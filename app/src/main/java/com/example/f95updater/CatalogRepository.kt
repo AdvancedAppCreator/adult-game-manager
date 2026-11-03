@@ -339,6 +339,7 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
     private val syncMutex = Mutex()
+    @Volatile private var lastSyncedRegistry: CatalogSourceRegistry? = null
     private val mutableContentRevision = MutableStateFlow(0L)
     val contentRevision: StateFlow<Long> = mutableContentRevision.asStateFlow()
 
@@ -383,8 +384,8 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                     }
                     200 -> {
                         val bytes = resp.body?.bytes() ?: error("empty body")
-                        catalogFile.writeBytes(bytes)
-                        invalidateIndex()
+                        val legacyChanged = replaceFileIfChanged(catalogFile, bytes)
+                        if (legacyChanged) invalidateIndex()
                         val etag = resp.header("ETag")
                         val lm   = resp.header("Last-Modified")
                         val count = countGames(bytes)
@@ -409,10 +410,10 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
     }
 
     private fun mergeSourceSync(legacyResult: CatalogSyncResult): CatalogSyncResult {
-        val labelsChanged = syncLabels()
-        if (labelsChanged) invalidateIndex()
         val sourceResult = syncSourceCatalogsBlocking()
-        val searchResult = syncCompiledSearchDatabaseBlocking()
+        val searchResult = syncCompiledSearchDatabaseBlocking(
+            lastSyncedRegistry?.searchDbUrl?.takeIf(String::isNotBlank),
+        )
         if (searchResult is CatalogSyncResult.Error) {
             AppLog.e("Catalog", "Compiled search database sync failed: ${searchResult.message}")
         }
@@ -431,14 +432,13 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                 legacySize + sourceSize + searchSize,
             )
         }
-        if (labelsChanged && legacyResult is CatalogSyncResult.NotModified) {
-            return CatalogSyncResult.Updated(0, labelsFile.length())
-        }
         return legacyResult
     }
 
-    private fun syncCompiledSearchDatabaseBlocking(): CatalogSyncResult {
-        val manifestUrl = AppConfigStore.current(context).searchDbUrl.trim()
+    private fun syncCompiledSearchDatabaseBlocking(snapshotUrl: String? = null): CatalogSyncResult {
+        val manifestUrl = (
+            snapshotUrl ?: AppConfigStore.current(context).searchDbUrl
+        ).trim()
         if (manifestUrl.isBlank()) return CatalogSyncResult.NotModified
         return runCatching {
             val manifestBytes = client.newCall(Request.Builder().url(manifestUrl).build()).execute().use { response ->
@@ -536,9 +536,10 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                 if (!resp.isSuccessful) error("index HTTP ${resp.code}")
                 resp.body?.bytes() ?: error("empty source catalog index")
             }
-            var contentChanged = replaceFileIfChanged(sourceIndexFile, indexBytes)
             val registry = indexBytes.inputStream().use { json.decodeFromStream<CatalogSourceRegistry>(it) }
+            lastSyncedRegistry = registry
             SourceRegistry.update(registry.catalogs)
+            var contentChanged = syncLabels(registry.labelsUrl?.takeIf(String::isNotBlank) ?: labelsUrl)
             sourceCatalogDir.mkdirs()
             var totalBytes = indexBytes.size.toLong()
             var totalCount = 0
@@ -572,8 +573,16 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                 ?.forEach {
                     if (it.delete()) contentChanged = true
                 }
+            if (replaceFileIfChanged(sourceIndexFile, indexBytes)) {
+                contentChanged = true
+            }
             if (contentChanged) {
-                invalidateIndex()
+                if (tryApplyCatalogDeltas(registry)) {
+                    invalidateCatalogDatabase()
+                } else {
+                    forceCatalogRebuild = true
+                    invalidateIndex()
+                }
                 CatalogSyncResult.Updated(totalCount, totalBytes)
             } else {
                 CatalogSyncResult.NotModified
@@ -583,21 +592,111 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
         }
     }
 
-    private fun syncLabels(): Boolean {
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private fun tryApplyCatalogDeltas(registry: CatalogSourceRegistry): Boolean {
+        val targetRevision = registry.catalogRowsRevision() ?: return false
+        val manifestUrl = registry.compileManifestUrl?.takeIf(String::isNotBlank) ?: return false
+        val settings = runBlocking { CatalogPrefs.load(context) }
+        val signature = catalogRowsSignature(settings)
+        if (!CatalogRowsDatabaseStore.isValid(catalogRowsDatabaseFile, signature)) return false
+        val currentRevision = CatalogRowsDatabaseStore.revision(catalogRowsDatabaseFile) ?: return false
+        if (currentRevision == targetRevision) return true
+        return runCatching {
+            val manifest = client.newCall(Request.Builder().url(manifestUrl).build()).execute().use { response ->
+                if (!response.isSuccessful) error("delta manifest HTTP ${response.code}")
+                response.body?.byteStream()?.use { input ->
+                    json.decodeFromStream<CatalogDeltaManifest>(input)
+                } ?: error("empty delta manifest")
+            }
+            check(manifest.titleCorpusFingerprint == targetRevision.titleCorpusFingerprint)
+            check(manifest.labelsFingerprint == targetRevision.labelsFingerprint)
+            check(manifest.synopsisCorpusFingerprint == targetRevision.synopsisCorpusFingerprint)
+            val descriptors = catalogDeltaChain(
+                manifest = manifest,
+                currentVersion = currentRevision.version,
+                targetVersion = targetRevision.version,
+            ) ?: error("no complete catalog delta chain")
+            check(descriptors.isNotEmpty()) { "catalog revision fingerprints changed without a delta" }
+            val deltas = descriptors.map { descriptor ->
+                val bytes = client.newCall(
+                    Request.Builder()
+                        .url(descriptor.url)
+                        .header("Accept-Encoding", "identity")
+                        .build(),
+                ).execute().use { response ->
+                    if (!response.isSuccessful) error("delta ${descriptor.version} HTTP ${response.code}")
+                    response.body?.bytes() ?: error("empty delta ${descriptor.version}")
+                }
+                check(descriptor.sizeBytes > 0L && bytes.size.toLong() == descriptor.sizeBytes) {
+                    "delta ${descriptor.version} size mismatch"
+                }
+                val sha256 = MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+                check(descriptor.sha256.isNotBlank() && sha256.equals(descriptor.sha256, ignoreCase = true)) {
+                    "delta ${descriptor.version} SHA-256 mismatch"
+                }
+                openMaybeGzipped(bytes.inputStream()).use { input ->
+                    json.decodeFromStream<CatalogDeltaPayload>(input)
+                }.also { payload ->
+                    check(payload.version == descriptor.version)
+                    check(payload.previousVersion == descriptor.previousVersion)
+                    check(descriptor.titleCorpusFingerprint.isNotBlank())
+                    check(payload.titleCorpusFingerprint == descriptor.titleCorpusFingerprint)
+                    check(descriptor.labelsFingerprint.isNotBlank())
+                    check(payload.labelsFingerprint == descriptor.labelsFingerprint)
+                    check(descriptor.synopsisCorpusFingerprint.isNotBlank())
+                    check(payload.synopsisCorpusFingerprint == descriptor.synopsisCorpusFingerprint)
+                }
+            }
+            cachedLabels = null
+            val currentLabels = labelsFile.inputStream().use {
+                json.decodeFromStream<CatalogLabelsV2>(it)
+            }
+            invalidateTextSearchIndex()
+            val targetLanguage = settings.translationTarget
+            val applied = CatalogRowsDatabaseStore.applyDeltas(
+                file = catalogRowsDatabaseFile,
+                signature = signature,
+                deltas = deltas,
+                labels = currentLabels,
+                translatedTitleAliases = { entry ->
+                    if (!settings.translateTitles) {
+                        emptyList()
+                    } else {
+                        listOfNotNull(
+                            CatalogTitleTranslator.cachedTitleTranslationBlocking(
+                                context = context,
+                                entryKey = catalogTextSearchKey(entry.source, entry.sourceId),
+                                sourceTitle = entry.title,
+                                targetLanguageTag = targetLanguage,
+                            ),
+                        )
+                    }
+                },
+            )
+            check(applied == targetRevision) { "catalog delta did not reach the target revision" }
+            true
+        }.onFailure {
+            AppLog.w("Catalog", "Catalog delta application failed; using complete rebuild", it)
+        }.getOrDefault(false)
+    }
+
+    private fun syncLabels(url: String): Boolean {
         val haveLocal = labelsFile.exists() && labelsFile.length() > 0L
         val prefs = runBlocking { context.catalogMetaStore.data.first() }
-        val builder = Request.Builder().url(labelsUrl)
+        val builder = Request.Builder().url(url)
         if (haveLocal) {
             prefs[LABELS_ETAG_KEY]?.let { builder.header("If-None-Match", it) }
             prefs[LABELS_LASTMOD_KEY]?.let { builder.header("If-Modified-Since", it) }
         }
-        return runCatching {
-            var changed = false
-            client.newCall(builder.build()).execute().use { resp ->
-                if (resp.code == 200) {
+        var changed = false
+        client.newCall(builder.build()).execute().use { resp ->
+            when (resp.code) {
+                200 -> {
                     resp.body?.bytes()?.let {
                         changed = replaceFileIfChanged(labelsFile, it)
-                    }
+                    } ?: error("empty labels")
                     val etag = resp.header("ETag")
                     val lm = resp.header("Last-Modified")
                     runBlocking {
@@ -608,11 +707,11 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                     }
                     if (changed) cachedLabels = null
                 }
-                // 304: keep existing labels.json. Other codes: leave cache untouched.
+                304 -> check(haveLocal) { "labels returned 304 without a local copy" }
+                else -> error("labels HTTP ${resp.code}")
             }
-            changed
-        }.onFailure { AppLog.e("Catalog", "label sync failed", it) }
-            .getOrDefault(false)
+        }
+        return changed
     }
 
     private fun replaceFileIfChanged(file: File, bytes: ByteArray): Boolean {
@@ -646,20 +745,22 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
     }
 
     internal suspend fun catalogRowsSignature(): String = withContext(Dispatchers.IO) {
-        val settings = CatalogPrefs.load(context)
+        catalogRowsSignature(CatalogPrefs.load(context))
+    }
+
+    private fun catalogRowsSignature(settings: CatalogPrefs.State): String {
         val targetLanguage = settings.translationTarget.trim().lowercase()
-        // NOTE: the translation alias revision is deliberately NOT part of this signature.
-        // Aliases are display/search-only translated titles written continuously by the
-        // background CatalogTranslationWorker; folding them in used to invalidate the whole
-        // catalog index on every worker write, forcing repeated full rebuilds of identical
-        // source-derived content on catalog open and refresh. New aliases are now folded by an
-        // explicit forced rebuild the worker runs once per pass (foldTranslatedTitles), off the
-        // UI/refresh path. translateTitles + targetLanguage stay so toggling translation or
-        // switching language still rebuilds.
-        catalogDataSignature(
-            "catalog-unified-v2:${CatalogTextSearchDatabaseStore.signatureGeneration}:" +
-                "${settings.translateTitles}:$targetLanguage",
-        )
+        val format =
+            "catalog-unified-v3:${CatalogTextSearchDatabaseStore.signatureGeneration}:" +
+                "${settings.translateTitles}:$targetLanguage"
+        val registry = sourceIndexFile
+            .takeIf { it.isFile && it.length() > 0L }
+            ?.let { file ->
+                runCatching {
+                    json.decodeFromString<CatalogSourceRegistry>(file.readText())
+                }.getOrNull()
+            }
+        return if (registry?.catalogRowsRevision() != null) format else catalogDataSignature(format)
     }
 
     /**
@@ -730,7 +831,12 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
             "prepareSerially: validating existing DB (exists=${databaseFile.isFile} " +
                 "bytes=${databaseFile.length()} forced=$forced)",
         )
-        if (!forced && CatalogRowsDatabaseStore.isValid(databaseFile, signature)) {
+        val registry = sourceCatalogIndex()
+        val targetRevision = registry?.catalogRowsRevision()
+        if (!forced &&
+            CatalogRowsDatabaseStore.isValid(databaseFile, signature) &&
+            (targetRevision == null || CatalogRowsDatabaseStore.revision(databaseFile) == targetRevision)
+        ) {
             AppLog.i("Catalog", "prepareSerially: existing DB is valid; reusing")
             _catalogBuildProgress.value = 1f
             deleteLegacyCatalogIndexes()
@@ -740,7 +846,6 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
         AppLog.i("Catalog", "prepareSerially: DB invalid/missing; loading source index")
         _catalogBuildProgress.value = 0f
         try {
-        val registry = sourceCatalogIndex()
         val totalEstimate = registry?.catalogs?.sumOf { it.count ?: 0 } ?: 0
         var processed = 0
         val labels = labels()
@@ -756,6 +861,7 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                 file = databaseFile,
                 signature = signature,
                 labels = labels,
+                revision = registry?.catalogRowsRevision(),
                 producer = { emit ->
                     sourceFiles.forEachIndexed { index, sourceFile ->
                         buildContext.ensureActive()

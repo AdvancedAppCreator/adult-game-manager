@@ -11,6 +11,7 @@ import androidx.sqlite.execSQL
 import java.io.File
 import java.security.MessageDigest
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -76,6 +77,13 @@ internal data class CatalogRowsStreamEntry(
     val translatedTitleAliases: List<String> = emptyList(),
 )
 
+internal data class CatalogRowsRevision(
+    val version: Int,
+    val titleCorpusFingerprint: String,
+    val labelsFingerprint: String,
+    val synopsisCorpusFingerprint: String,
+)
+
 /** The production catalog uses FILE so large filter sets do not compete with the app heap. */
 internal enum class CatalogRowsTempStoreMode(val pragmaValue: String) {
     MEMORY("MEMORY"),
@@ -83,9 +91,13 @@ internal enum class CatalogRowsTempStoreMode(val pragmaValue: String) {
 }
 
 internal object CatalogRowsDatabaseStore {
-    private const val SCHEMA_VERSION = "3"
+    private const val SCHEMA_VERSION = "4"
     private const val META_SCHEMA = "schema"
     private const val META_SIGNATURE = "signature"
+    private const val META_CATALOG_VERSION = "catalog_version"
+    private const val META_TITLE_FINGERPRINT = "title_corpus_fingerprint"
+    private const val META_LABELS_FINGERPRINT = "labels_fingerprint"
+    private const val META_SYNOPSIS_FINGERPRINT = "synopsis_corpus_fingerprint"
     private const val VALUE_SEPARATOR = "\u001F"
     private val json = Json {
         encodeDefaults = true
@@ -110,6 +122,13 @@ internal object CatalogRowsDatabaseStore {
             deleteDatabaseFiles(file)
             false
         }
+    }
+
+    fun revision(file: File): CatalogRowsRevision? {
+        if (!file.isFile) return null
+        return runCatching {
+            openReadOnly(file).use(::readRevision)
+        }.getOrNull()
     }
 
     fun build(
@@ -140,6 +159,7 @@ internal object CatalogRowsDatabaseStore {
         signature: String,
         rows: List<CatalogSearchEntry>,
         translatedTitleAliases: Map<String, List<String>> = emptyMap(),
+        revision: CatalogRowsRevision? = null,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
         checkCancelled: () -> Unit = {},
         tempStore: CatalogRowsTempStoreMode = CatalogRowsTempStoreMode.FILE,
@@ -147,6 +167,7 @@ internal object CatalogRowsDatabaseStore {
         file = file,
         signature = signature,
         expectedCount = rows.size,
+        revision = revision,
         producer = { emit ->
             rows.forEach { row ->
                 val entry = row.entry
@@ -168,6 +189,7 @@ internal object CatalogRowsDatabaseStore {
         signature: String,
         expectedCount: Int? = null,
         labels: CatalogLabelsV2?,
+        revision: CatalogRowsRevision? = null,
         producer: ((CatalogRowsStreamEntry) -> Unit) -> Unit,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
         checkCancelled: () -> Unit = {},
@@ -176,6 +198,7 @@ internal object CatalogRowsDatabaseStore {
         file = file,
         signature = signature,
         expectedCount = expectedCount,
+        revision = revision,
         producer = { emit ->
             producer { streamed ->
                 emit(
@@ -193,6 +216,7 @@ internal object CatalogRowsDatabaseStore {
         file: File,
         signature: String,
         expectedCount: Int?,
+        revision: CatalogRowsRevision? = null,
         producer: ((CatalogSearchEntry, List<String>) -> Unit) -> Unit,
         onProgress: (completed: Int, total: Int) -> Unit,
         checkCancelled: () -> Unit,
@@ -201,6 +225,7 @@ internal object CatalogRowsDatabaseStore {
         try {
             synchronizeGeneratedOnce(
                 file, signature, expectedCount, producer, onProgress, checkCancelled, tempStore,
+                revision,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -221,6 +246,7 @@ internal object CatalogRowsDatabaseStore {
             try {
                 synchronizeGeneratedOnce(
                     file, signature, expectedCount, producer, onProgress, checkCancelled, tempStore,
+                    revision,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -265,6 +291,7 @@ internal object CatalogRowsDatabaseStore {
         onProgress: (completed: Int, total: Int) -> Unit,
         checkCancelled: () -> Unit,
         tempStore: CatalogRowsTempStoreMode,
+        revision: CatalogRowsRevision?,
     ) {
         require(expectedCount == null || expectedCount > 0) {
             "Expected catalog row count must be positive when provided"
@@ -299,6 +326,7 @@ internal object CatalogRowsDatabaseStore {
                     onProgress,
                     checkCancelled,
                     freshBuild = true,
+                    revision = revision,
                 )
                 createIndexes(connection)
             }
@@ -316,6 +344,7 @@ internal object CatalogRowsDatabaseStore {
         entries: List<SourceCatalogEntry>,
         labels: CatalogLabelsV2?,
         translatedTitleAliases: Map<String, List<String>> = emptyMap(),
+        revision: CatalogRowsRevision? = null,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
         checkCancelled: () -> Unit = {},
         tempStore: CatalogRowsTempStoreMode = CatalogRowsTempStoreMode.FILE,
@@ -323,6 +352,7 @@ internal object CatalogRowsDatabaseStore {
         file = file,
         signature = signature,
         expectedCount = entries.size,
+        revision = revision,
         producer = { emit ->
             entries.forEach { entry ->
                 emit(
@@ -335,6 +365,87 @@ internal object CatalogRowsDatabaseStore {
         checkCancelled = checkCancelled,
         tempStore = tempStore,
     )
+
+    fun applyDeltas(
+        file: File,
+        signature: String,
+        deltas: List<CatalogDeltaPayload>,
+        labels: CatalogLabelsV2?,
+        translatedTitleAliases: (SourceCatalogEntry) -> List<String> = { emptyList() },
+        checkCancelled: () -> Unit = {},
+    ): CatalogRowsRevision {
+        require(deltas.isNotEmpty()) { "Catalog delta chain is empty" }
+        openReadWrite(file).use { connection ->
+            check(isRowSchemaCompatible(connection) && CatalogTextSearchDatabaseStore.isCompatible(connection)) {
+                "Catalog database is incompatible"
+            }
+            check(readMeta(connection, META_SIGNATURE) == signature) {
+                "Catalog database settings changed"
+            }
+            var revision = readRevision(connection) ?: error("Catalog database has no revision")
+            val initialLabelsFingerprint = revision.labelsFingerprint
+            connection.execSQL("BEGIN IMMEDIATE")
+            try {
+                connection.execSQL(
+                    "CREATE TEMP TABLE IF NOT EXISTS catalog_rows_seen_keys(" +
+                        "entry_key TEXT PRIMARY KEY) WITHOUT ROWID",
+                )
+                var rowsChanged = false
+                CatalogRowsWriter(connection, freshBuild = false).use { rowsWriter ->
+                    CatalogTextSearchDatabaseStore.beginUpdate(connection).use { searchWriter ->
+                        deltas.forEach { delta ->
+                            checkCancelled()
+                            validateDeltaBase(delta, revision)
+                            validateDeltaOperations(connection, delta)
+                            rowsChanged = rowsChanged ||
+                                delta.added.isNotEmpty() ||
+                                delta.changed.isNotEmpty() ||
+                                delta.removed.isNotEmpty()
+                            delta.removed.forEach { key ->
+                                checkCancelled()
+                                searchWriter.delete(key)
+                                rowsWriter.delete(key)
+                            }
+                            (delta.added + delta.changed).forEach { entry ->
+                                checkCancelled()
+                                val rowId = rowsWriter.upsert(CatalogSearchEntry.from(entry, labels))
+                                searchWriter.upsert(
+                                    CatalogTextSearchDocument(
+                                        key = catalogTextSearchKey(entry.source, entry.sourceId),
+                                        displayTitle = entry.title,
+                                        titles = catalogTextSearchTitles(
+                                            entry,
+                                            translatedTitleAliases(entry),
+                                        ),
+                                        sourceEntry = entry,
+                                    ),
+                                    rowId,
+                                )
+                            }
+                            revision = CatalogRowsRevision(
+                                version = delta.version,
+                                titleCorpusFingerprint = delta.titleCorpusFingerprint,
+                                labelsFingerprint = delta.labelsFingerprint,
+                                synopsisCorpusFingerprint = delta.synopsisCorpusFingerprint,
+                            )
+                        }
+                    }
+                }
+                if (revision.labelsFingerprint != initialLabelsFingerprint) {
+                    relabelRows(connection, labels, checkCancelled)
+                }
+                if (rowsChanged || revision.labelsFingerprint != initialLabelsFingerprint) {
+                    rebuildTagLabels(connection)
+                }
+                writeRevision(connection, revision)
+                connection.execSQL("COMMIT")
+                return revision
+            } catch (error: Throwable) {
+                runCatching { connection.execSQL("ROLLBACK") }
+                throw error
+            }
+        }
+    }
 
     fun totalCount(file: File): Int =
         openReadOnly(file).use { connection ->
@@ -614,6 +725,7 @@ internal object CatalogRowsDatabaseStore {
         onProgress: (completed: Int, total: Int) -> Unit,
         checkCancelled: () -> Unit,
         freshBuild: Boolean,
+        revision: CatalogRowsRevision?,
     ) {
         val startedAt = System.currentTimeMillis()
         var inserted = 0
@@ -647,7 +759,7 @@ internal object CatalogRowsDatabaseStore {
                             CatalogTextSearchDocument(
                                 key = key,
                                 displayTitle = entry.title,
-                                titles = listOf(entry.title) + aliases,
+                                titles = catalogTextSearchTitles(entry, aliases),
                                 sourceEntry = entry,
                             ),
                             rowId,
@@ -676,6 +788,7 @@ internal object CatalogRowsDatabaseStore {
                     if (!freshBuild) searchWriter.deleteUnseen()
                     replaceTagLabels(connection, labelsByToken)
                     writeMeta(connection, META_SIGNATURE, signature)
+                    revision?.let { writeRevision(connection, it) }
                     connection.execSQL("COMMIT")
                     AppLog.i(
                         "CatalogRows",
@@ -780,6 +893,113 @@ internal object CatalogRowsDatabaseStore {
             toHex(digest())
         }
 
+    private fun validateDeltaBase(delta: CatalogDeltaPayload, revision: CatalogRowsRevision) {
+        check(delta.schemaVersion == 2) { "Unsupported catalog delta schema ${delta.schemaVersion}" }
+        check(delta.previousVersion == revision.version && delta.version == delta.previousVersion + 1) {
+            "Catalog delta version mismatch"
+        }
+        check(
+            delta.previousTitleCorpusFingerprint == revision.titleCorpusFingerprint &&
+                delta.previousLabelsFingerprint == revision.labelsFingerprint &&
+                delta.previousSynopsisCorpusFingerprint == revision.synopsisCorpusFingerprint,
+        ) {
+            "Catalog delta fingerprint mismatch"
+        }
+        check(
+            delta.titleCorpusFingerprint.isNotBlank() &&
+                delta.labelsFingerprint.isNotBlank() &&
+                delta.synopsisCorpusFingerprint.isNotBlank(),
+        ) {
+            "Catalog delta is missing fingerprints"
+        }
+    }
+
+    private fun validateDeltaOperations(
+        connection: SQLiteConnection,
+        delta: CatalogDeltaPayload,
+    ) {
+        val added = delta.added.associateByEntryKey("added")
+        val changed = delta.changed.associateByEntryKey("changed")
+        val removed = delta.removed.toSet()
+        check(removed.size == delta.removed.size && removed.none(String::isBlank)) {
+            "Catalog delta has invalid removed keys"
+        }
+        check(
+            added.keys.intersect(changed.keys).isEmpty() &&
+                added.keys.intersect(removed).isEmpty() &&
+                changed.keys.intersect(removed).isEmpty(),
+        ) {
+            "Catalog delta operations overlap"
+        }
+        connection.prepare("SELECT 1 FROM catalog_rows WHERE entry_key = ?").use { statement ->
+            fun exists(key: String): Boolean {
+                statement.reset()
+                statement.clearBindings()
+                statement.bindText(1, key)
+                return statement.step()
+            }
+            check(added.keys.none(::exists)) { "Catalog delta adds an existing entry" }
+            check(changed.keys.all(::exists)) { "Catalog delta changes a missing entry" }
+            check(removed.all(::exists)) { "Catalog delta removes a missing entry" }
+        }
+    }
+
+    private fun List<SourceCatalogEntry>.associateByEntryKey(operation: String): Map<String, SourceCatalogEntry> {
+        val entries = associateBy { catalogTextSearchKey(it.source, it.sourceId) }
+        check(entries.size == size) { "Catalog delta has duplicate $operation entries" }
+        check(entries.keys.none(String::isBlank)) { "Catalog delta has invalid $operation entries" }
+        return entries
+    }
+
+    private fun readRevision(connection: SQLiteConnection): CatalogRowsRevision? {
+        val version = readMeta(connection, META_CATALOG_VERSION)?.toIntOrNull() ?: return null
+        return CatalogRowsRevision(
+            version = version,
+            titleCorpusFingerprint = readMeta(connection, META_TITLE_FINGERPRINT) ?: return null,
+            labelsFingerprint = readMeta(connection, META_LABELS_FINGERPRINT) ?: return null,
+            synopsisCorpusFingerprint = readMeta(connection, META_SYNOPSIS_FINGERPRINT) ?: return null,
+        )
+    }
+
+    private fun writeRevision(connection: SQLiteConnection, revision: CatalogRowsRevision) {
+        writeMeta(connection, META_CATALOG_VERSION, revision.version.toString())
+        writeMeta(connection, META_TITLE_FINGERPRINT, revision.titleCorpusFingerprint)
+        writeMeta(connection, META_LABELS_FINGERPRINT, revision.labelsFingerprint)
+        writeMeta(connection, META_SYNOPSIS_FINGERPRINT, revision.synopsisCorpusFingerprint)
+    }
+
+    private fun rebuildTagLabels(connection: SQLiteConnection) {
+        val labelsByToken = linkedMapOf<String, String>()
+        connection.prepare("SELECT tag_labels_json FROM catalog_rows").use { statement ->
+            while (statement.step()) {
+                json.decodeFromString<List<String>>(statement.getText(0)).forEach { label ->
+                    val trimmed = label.trim()
+                    val token = catalogTagFilterToken(trimmed)
+                    if (trimmed.isNotEmpty() && token.isNotEmpty()) {
+                        labelsByToken.putIfAbsent(token, trimmed)
+                    }
+                }
+            }
+        }
+        replaceTagLabels(connection, labelsByToken)
+    }
+
+    private fun relabelRows(
+        connection: SQLiteConnection,
+        labels: CatalogLabelsV2?,
+        checkCancelled: () -> Unit,
+    ) {
+        connection.prepare("SELECT entry_json FROM catalog_rows ORDER BY row_id").use { statement ->
+            CatalogRowsWriter(connection, freshBuild = false).use { writer ->
+                while (statement.step()) {
+                    checkCancelled()
+                    val entry = json.decodeFromString<SourceCatalogEntry>(statement.getText(0))
+                    writer.upsert(CatalogSearchEntry.from(entry, labels))
+                }
+            }
+        }
+    }
+
     private fun readMeta(connection: SQLiteConnection, key: String): String? =
         connection.prepare(
             "SELECT value FROM catalog_rows_meta WHERE key = ?",
@@ -868,6 +1088,7 @@ internal object CatalogRowsDatabaseStore {
             WHERE entry_key = ?
             """.trimIndent(),
         )
+        private val deleteRow = connection.prepare("DELETE FROM catalog_rows WHERE entry_key = ?")
 
         fun upsert(row: CatalogSearchEntry): Int {
             val entry = row.entry
@@ -911,6 +1132,13 @@ internal object CatalogRowsDatabaseStore {
                 lastChange = RowChange.UNCHANGED
             }
             return existingRowId
+        }
+
+        fun delete(key: String) {
+            deleteRow.reset()
+            deleteRow.clearBindings()
+            deleteRow.bindText(1, key)
+            deleteRow.step()
         }
 
         fun deleteUnseen(): Int {
@@ -970,7 +1198,8 @@ internal object CatalogRowsDatabaseStore {
         }
 
         override fun close() {
-            listOf(selectExisting, markSeen, insert, selectRowId, lastRowId, update).forEach(SQLiteStatement::close)
+            listOf(selectExisting, markSeen, insert, selectRowId, lastRowId, update, deleteRow)
+                .forEach(SQLiteStatement::close)
         }
     }
 }

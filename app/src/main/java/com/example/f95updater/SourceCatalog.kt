@@ -90,6 +90,14 @@ data class CatalogSourceRegistry(
     val schemaVersion: Int = 2,
     val generatedAt: String = "",
     val catalogs: List<CatalogSourceInfo> = emptyList(),
+    val labelsUrl: String? = null,
+    val searchDbUrl: String? = null,
+    val compileManifestUrl: String? = null,
+    val compileSnapshotId: String? = null,
+    val deltaVersion: Int? = null,
+    val titleCorpusFingerprint: String? = null,
+    val labelsFingerprint: String? = null,
+    val synopsisCorpusFingerprint: String? = null,
 )
 
 @Serializable
@@ -111,6 +119,80 @@ data class CatalogSourceInfo(
     /** Source generation used to version persistent detail-shard caches. */
     val detailsGeneratedAt: String? = null,
 )
+
+@Serializable
+data class CatalogDeltaManifest(
+    val schemaVersion: Int = 2,
+    val currentVersion: Int = 0,
+    val oldestDeltaVersion: Int? = null,
+    val titleCorpusFingerprint: String = "",
+    val labelsFingerprint: String = "",
+    val synopsisCorpusFingerprint: String = "",
+    val deltas: List<CatalogDeltaDescriptor> = emptyList(),
+)
+
+@Serializable
+data class CatalogDeltaDescriptor(
+    val version: Int,
+    val previousVersion: Int,
+    val url: String,
+    val sizeBytes: Long = 0,
+    val sha256: String = "",
+    val titleCorpusFingerprint: String = "",
+    val labelsFingerprint: String = "",
+    val synopsisCorpusFingerprint: String = "",
+)
+
+@Serializable
+data class CatalogDeltaPayload(
+    val schemaVersion: Int = 2,
+    val version: Int,
+    val previousVersion: Int,
+    val previousTitleCorpusFingerprint: String = "",
+    val titleCorpusFingerprint: String = "",
+    val previousLabelsFingerprint: String = "",
+    val labelsFingerprint: String = "",
+    val previousSynopsisCorpusFingerprint: String = "",
+    val synopsisCorpusFingerprint: String = "",
+    val added: List<SourceCatalogEntry> = emptyList(),
+    val changed: List<SourceCatalogEntry> = emptyList(),
+    val removed: List<String> = emptyList(),
+)
+
+internal fun catalogDeltaChain(
+    manifest: CatalogDeltaManifest,
+    currentVersion: Int,
+    targetVersion: Int,
+): List<CatalogDeltaDescriptor>? {
+    if (manifest.schemaVersion != 2 || manifest.currentVersion != targetVersion) return null
+    if (currentVersion == targetVersion) return emptyList()
+    if (currentVersion > targetVersion) return null
+    val grouped = manifest.deltas.groupBy(CatalogDeltaDescriptor::previousVersion)
+    if (grouped.any { it.value.size != 1 }) return null
+    val byPrevious = grouped.mapValues { it.value.single() }
+    val result = mutableListOf<CatalogDeltaDescriptor>()
+    var version = currentVersion
+    while (version < targetVersion) {
+        val next = byPrevious[version] ?: return null
+        if (next.version != version + 1 || next.url.isBlank()) return null
+        result += next
+        version = next.version
+    }
+    return result.takeIf { version == targetVersion }
+}
+
+internal fun CatalogSourceRegistry.catalogRowsRevision(): CatalogRowsRevision? {
+    val version = deltaVersion ?: return null
+    val titleFingerprint = titleCorpusFingerprint?.takeIf(String::isNotBlank) ?: return null
+    val labelsFingerprint = labelsFingerprint?.takeIf(String::isNotBlank) ?: return null
+    val synopsisFingerprint = synopsisCorpusFingerprint?.takeIf(String::isNotBlank) ?: return null
+    return CatalogRowsRevision(
+        version = version,
+        titleCorpusFingerprint = titleFingerprint,
+        labelsFingerprint = labelsFingerprint,
+        synopsisCorpusFingerprint = synopsisFingerprint,
+    )
+}
 
 /** Runtime view of the downloaded source registry. Populated by [CatalogRepository]
  *  on load/sync and consulted wherever the app needs per-source display name, thread

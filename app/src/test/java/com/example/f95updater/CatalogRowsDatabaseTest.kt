@@ -475,6 +475,238 @@ class CatalogRowsDatabaseTest {
     }
 
     @Test
+    fun catalogDeltaUpdatesMetadataWithoutRewritingNamesThenRenamesSelectively() {
+        val database = File(temporaryFolder.root, "catalog-delta.db")
+        val initial = SourceCatalogEntry(
+            source = "f95zone",
+            sourceId = "1",
+            canonicalUrl = "",
+            title = "Original Title",
+            versionText = "1.0",
+            rating = 1.0,
+        )
+        val firstRevision = CatalogRowsRevision(1, "title-1", "labels-1", "synopsis-1")
+        CatalogRowsDatabaseStore.synchronizeFromSourceEntries(
+            file = database,
+            signature = "settings",
+            entries = listOf(initial),
+            labels = null,
+            revision = firstRevision,
+        )
+        val originalNameRows = ftsRowIds(database, "f95zone:1")
+
+        val metadataOnly = initial.copy(versionText = "2.0", rating = 5.0)
+        val secondRevision = CatalogRowsDatabaseStore.applyDeltas(
+            file = database,
+            signature = "settings",
+            deltas = listOf(
+                CatalogDeltaPayload(
+                    version = 2,
+                    previousVersion = 1,
+                    previousTitleCorpusFingerprint = "title-1",
+                    titleCorpusFingerprint = "title-1",
+                    previousLabelsFingerprint = "labels-1",
+                    labelsFingerprint = "labels-1",
+                    previousSynopsisCorpusFingerprint = "synopsis-1",
+                    synopsisCorpusFingerprint = "synopsis-1",
+                    changed = listOf(metadataOnly),
+                ),
+            ),
+            labels = null,
+        )
+
+        assertEquals(CatalogRowsRevision(2, "title-1", "labels-1", "synopsis-1"), secondRevision)
+        assertEquals(originalNameRows, ftsRowIds(database, "f95zone:1"))
+        CatalogRowsDatabaseStore.openQuery(database, defaultFilter()).use { query ->
+            assertEquals(5.0, query.load(0, 1).entries.single().rating)
+            assertEquals("2.0", query.load(0, 1).entries.single().versionText)
+        }
+
+        val renamed = metadataOnly.copy(title = "Renamed Title")
+        CatalogRowsDatabaseStore.applyDeltas(
+            file = database,
+            signature = "settings",
+            deltas = listOf(
+                CatalogDeltaPayload(
+                    version = 3,
+                    previousVersion = 2,
+                    previousTitleCorpusFingerprint = "title-1",
+                    titleCorpusFingerprint = "title-2",
+                    previousLabelsFingerprint = "labels-1",
+                    labelsFingerprint = "labels-1",
+                    previousSynopsisCorpusFingerprint = "synopsis-1",
+                    synopsisCorpusFingerprint = "synopsis-1",
+                    changed = listOf(renamed),
+                ),
+            ),
+            labels = null,
+        )
+        CatalogTextSearchIndex.open(database).use { index ->
+            assertTrue(index.search("Original Title").isEmpty())
+            assertEquals("Renamed Title", index.search("Renamed Title").single().document.displayTitle)
+        }
+    }
+
+    @Test
+    fun catalogDeltaFingerprintMismatchRollsBack() {
+        val database = File(temporaryFolder.root, "catalog-delta-rollback.db")
+        val initial = SourceCatalogEntry("f95zone", "1", "", "Preserved", rating = 1.0)
+        CatalogRowsDatabaseStore.synchronizeFromSourceEntries(
+            file = database,
+            signature = "settings",
+            entries = listOf(initial),
+            labels = null,
+            revision = CatalogRowsRevision(4, "title-4", "labels-4", "synopsis-4"),
+        )
+
+        val failure = runCatching {
+            CatalogRowsDatabaseStore.applyDeltas(
+                file = database,
+                signature = "settings",
+                deltas = listOf(
+                    CatalogDeltaPayload(
+                        version = 5,
+                        previousVersion = 4,
+                        previousTitleCorpusFingerprint = "wrong",
+                        titleCorpusFingerprint = "title-5",
+                        previousLabelsFingerprint = "labels-4",
+                        labelsFingerprint = "labels-4",
+                        previousSynopsisCorpusFingerprint = "synopsis-4",
+                        synopsisCorpusFingerprint = "synopsis-4",
+                        changed = listOf(initial.copy(title = "Corrupted")),
+                    ),
+                ),
+                labels = null,
+            )
+        }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertEquals(
+            CatalogRowsRevision(4, "title-4", "labels-4", "synopsis-4"),
+            CatalogRowsDatabaseStore.revision(database),
+        )
+        CatalogTextSearchIndex.open(database).use { index ->
+            assertEquals("Preserved", index.search("Preserved").single().document.displayTitle)
+            assertTrue(index.search("Corrupted").isEmpty())
+        }
+    }
+
+    @Test
+    fun catalogDeltaRejectsInvalidOperationsAndRollsBack() {
+        val database = File(temporaryFolder.root, "catalog-delta-invalid-operations.db")
+        val initial = SourceCatalogEntry("f95zone", "1", "", "Preserved")
+        CatalogRowsDatabaseStore.synchronizeFromSourceEntries(
+            file = database,
+            signature = "settings",
+            entries = listOf(initial),
+            labels = null,
+            revision = CatalogRowsRevision(1, "title-1", "labels-1", "synopsis-1"),
+        )
+        val invalid = listOf(
+            CatalogDeltaPayload(
+                version = 2,
+                previousVersion = 1,
+                previousTitleCorpusFingerprint = "title-1",
+                titleCorpusFingerprint = "title-1",
+                previousLabelsFingerprint = "labels-1",
+                labelsFingerprint = "labels-1",
+                previousSynopsisCorpusFingerprint = "synopsis-1",
+                synopsisCorpusFingerprint = "synopsis-1",
+                added = listOf(initial),
+            ),
+            CatalogDeltaPayload(
+                version = 2,
+                previousVersion = 1,
+                previousTitleCorpusFingerprint = "title-1",
+                titleCorpusFingerprint = "title-1",
+                previousLabelsFingerprint = "labels-1",
+                labelsFingerprint = "labels-1",
+                previousSynopsisCorpusFingerprint = "synopsis-1",
+                synopsisCorpusFingerprint = "synopsis-1",
+                changed = listOf(initial.copy(sourceId = "missing")),
+            ),
+            CatalogDeltaPayload(
+                version = 2,
+                previousVersion = 1,
+                previousTitleCorpusFingerprint = "title-1",
+                titleCorpusFingerprint = "title-1",
+                previousLabelsFingerprint = "labels-1",
+                labelsFingerprint = "labels-1",
+                previousSynopsisCorpusFingerprint = "synopsis-1",
+                synopsisCorpusFingerprint = "synopsis-1",
+                removed = listOf("f95zone:missing"),
+            ),
+        )
+
+        invalid.forEach { delta ->
+            assertTrue(
+                runCatching {
+                    CatalogRowsDatabaseStore.applyDeltas(
+                        file = database,
+                        signature = "settings",
+                        deltas = listOf(delta),
+                        labels = null,
+                    )
+                }.isFailure,
+            )
+            assertEquals(
+                CatalogRowsRevision(1, "title-1", "labels-1", "synopsis-1"),
+                CatalogRowsDatabaseStore.revision(database),
+            )
+            CatalogTextSearchIndex.open(database).use { index ->
+                assertEquals("Preserved", index.search("Preserved").single().document.displayTitle)
+            }
+        }
+    }
+
+    @Test
+    fun catalogDeltaRelabelsRowsWithoutRewritingNames() {
+        val database = File(temporaryFolder.root, "catalog-delta-labels.db")
+        val entry = SourceCatalogEntry(
+            source = SOURCE_F95ZONE,
+            sourceId = "1",
+            canonicalUrl = "",
+            title = "Tagged Game",
+            tags = listOf("1"),
+        )
+        val oldLabels = CatalogLabelsV2(
+            sources = mapOf(SOURCE_F95ZONE to SourceLabels(tags = mapOf("1" to "Old Label"))),
+        )
+        CatalogRowsDatabaseStore.synchronizeFromSourceEntries(
+            file = database,
+            signature = "settings",
+            entries = listOf(entry),
+            labels = oldLabels,
+            revision = CatalogRowsRevision(1, "title-1", "labels-1", "synopsis-1"),
+        )
+        val originalNameRows = ftsRowIds(database, "f95zone:1")
+
+        val newLabels = CatalogLabelsV2(
+            sources = mapOf(SOURCE_F95ZONE to SourceLabels(tags = mapOf("1" to "New Label"))),
+        )
+        CatalogRowsDatabaseStore.applyDeltas(
+            file = database,
+            signature = "settings",
+            deltas = listOf(
+                CatalogDeltaPayload(
+                    version = 2,
+                    previousVersion = 1,
+                    previousTitleCorpusFingerprint = "title-1",
+                    titleCorpusFingerprint = "title-1",
+                    previousLabelsFingerprint = "labels-1",
+                    labelsFingerprint = "labels-2",
+                    previousSynopsisCorpusFingerprint = "synopsis-1",
+                    synopsisCorpusFingerprint = "synopsis-1",
+                ),
+            ),
+            labels = newLabels,
+        )
+
+        assertEquals(listOf("New Label"), CatalogRowsDatabaseStore.tagLabels(database))
+        assertEquals(originalNameRows, ftsRowIds(database, "f95zone:1"))
+    }
+
+    @Test
     fun synchronizationRenamesAddsAndRemovesRowsAndSearchDocuments() {
         val database = buildDatabase(
             listOf(
@@ -710,6 +942,7 @@ class CatalogRowsDatabaseTest {
             val sts = page.groups.first { it.agmGroupId == "g_sts" }
             assertEquals(setOf("f95zone", "dlsite"), sts.members.map { it.source }.toSet())
         }
+
     }
 
     @Test
@@ -803,4 +1036,19 @@ class CatalogRowsDatabaseTest {
             assertEquals(listOf("Ignored"), query.loadGroups(0, 10).groups.flatMap { it.members }.map { it.title })
         }
     }
+
+    private fun ftsRowIds(database: File, key: String): List<Long> =
+        androidx.sqlite.driver.bundled.BundledSQLiteDriver().open(
+            database.absolutePath,
+            androidx.sqlite.driver.bundled.SQLITE_OPEN_READONLY,
+        ).use { connection ->
+            buildList {
+                connection.prepare(
+                    "SELECT rowid FROM names_fts WHERE doc_key = ? ORDER BY rowid",
+                ).use { statement ->
+                    statement.bindText(1, key)
+                    while (statement.step()) add(statement.getLong(0))
+                }
+            }
+        }
 }

@@ -28,6 +28,18 @@ internal data class CatalogTextSearchDocument(
     val legacyGame: CatalogGame? = null,
 )
 
+internal fun catalogTextSearchTitles(
+    entry: SourceCatalogEntry,
+    translatedAliases: List<String> = emptyList(),
+): List<String> = buildList {
+    add(entry.title)
+    entry.titleEn?.let(::add)
+    entry.titleRomaji?.let(::add)
+    addAll(translatedAliases)
+}.map(String::trim)
+    .filter(String::isNotEmpty)
+    .distinctBy(String::lowercase)
+
 internal enum class CatalogNameMatchKind(val score: Int) {
     Exact(1000),
     Prefix(950),
@@ -1001,6 +1013,12 @@ internal class CatalogTextSearchDatabaseWriter internal constructor(
     private val upsertDocumentGroup = connection.prepare(
         "INSERT OR REPLACE INTO search_document_groups(doc_key, agm_group_id) VALUES (?, ?)",
     )
+    private val deleteDocumentGroup = connection.prepare(
+        "DELETE FROM search_document_groups WHERE doc_key = ?",
+    )
+    private val deleteDocument = connection.prepare(
+        "DELETE FROM search_documents WHERE doc_key = ?",
+    )
 
     fun upsert(document: CatalogTextSearchDocument, documentOrder: Int) {
         val prepared = CatalogTextSearchDatabaseStore.prepare(document)
@@ -1135,6 +1153,16 @@ internal class CatalogTextSearchDatabaseWriter internal constructor(
         )
     }
 
+    fun delete(key: String) {
+        listOf(deleteFtsNames, deletePreparedTitles, deleteIdentifiers, deleteDocumentGroup, deleteDocument)
+            .forEach { statement ->
+                statement.reset()
+                statement.clearBindings()
+                statement.bindText(1, key)
+                statement.step()
+            }
+    }
+
     private fun replaceNames(document: CatalogTextSearchDatabaseStore.PreparedCatalogTextSearchDocument) {
         deleteFtsNames.reset()
         deleteFtsNames.clearBindings()
@@ -1195,6 +1223,8 @@ internal class CatalogTextSearchDatabaseWriter internal constructor(
             insertFtsName,
             insertIdentifier,
             upsertDocumentGroup,
+            deleteDocumentGroup,
+            deleteDocument,
         ).forEach(SQLiteStatement::close)
     }
 

@@ -2,10 +2,36 @@ package com.example.f95updater
 
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SourceCatalogTest {
+    @Test
+    fun deltaChainRequiresEveryRevisionInOrder() {
+        val one = CatalogDeltaDescriptor(11, 10, "https://example.test/11")
+        val two = CatalogDeltaDescriptor(12, 11, "https://example.test/12")
+        val manifest = CatalogDeltaManifest(
+            currentVersion = 12,
+            deltas = listOf(two, one),
+        )
+
+        assertEquals(listOf(one, two), catalogDeltaChain(manifest, 10, 12))
+        assertEquals(emptyList<CatalogDeltaDescriptor>(), catalogDeltaChain(manifest, 12, 12))
+        assertNull(catalogDeltaChain(manifest.copy(currentVersion = 13), 12, 12))
+        assertNull(catalogDeltaChain(manifest.copy(deltas = listOf(two)), 10, 12))
+        assertNull(catalogDeltaChain(manifest, 10, 13))
+        assertNull(catalogDeltaChain(manifest.copy(deltas = listOf(one, one.copy(version = 99))), 10, 12))
+        assertNull(catalogDeltaChain(manifest.copy(schemaVersion = 3), 10, 12))
+        assertNull(
+            catalogDeltaChain(
+                manifest.copy(deltas = listOf(one.copy(version = 12, previousVersion = 10))),
+                10,
+                12,
+            ),
+        )
+    }
+
     private val labelsV2 = CatalogLabelsV2(
         sources = mapOf(
             SOURCE_F95ZONE to SourceLabels(
