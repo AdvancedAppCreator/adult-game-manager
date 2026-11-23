@@ -43,11 +43,30 @@ internal fun uniqueHighestPriorityCatalogGame(games: List<CatalogGame>): Catalog
     return games.filter { SourceRegistry.priority(it.source) == highestPriority }.singleOrNull()
 }
 
-/** Parses an ISO-8601 instant into epoch seconds, returning 0 for null/blank/unparseable input. */
-internal fun parseIsoEpochSeconds(value: String?): Long =
-    value?.takeIf { it.isNotBlank() }?.let {
-        runCatching { java.time.Instant.parse(it).epochSecond }.getOrDefault(0L)
-    } ?: 0L
+/**
+ * Parses catalog timestamps into epoch seconds. Sources currently emit a mix of UTC instants,
+ * offset timestamps, timezone-less timestamps, and date-only values; timezone-less values are UTC.
+ */
+internal fun parseIsoEpochSeconds(value: String?): Long {
+    val text = value?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
+    return runCatching { java.time.Instant.parse(text).epochSecond }
+        .recoverCatching { java.time.OffsetDateTime.parse(text).toInstant().epochSecond }
+        .recoverCatching {
+            java.time.LocalDateTime.parse(text).toInstant(java.time.ZoneOffset.UTC).epochSecond
+        }
+        .recoverCatching {
+            java.time.LocalDate.parse(text).atStartOfDay(java.time.ZoneOffset.UTC).toEpochSecond()
+        }
+        .getOrDefault(0L)
+}
+
+internal fun catalogUpdatedEpochSeconds(entry: SourceCatalogEntry): Long =
+    parseIsoEpochSeconds(entry.modifiedAt).takeIf { it > 0L }
+        ?: parseIsoEpochSeconds(entry.publishedAt)
+
+internal fun catalogPublishedEpochSeconds(entry: SourceCatalogEntry): Long =
+    parseIsoEpochSeconds(entry.publishedAt).takeIf { it > 0L }
+        ?: parseIsoEpochSeconds(entry.modifiedAt)
 
 /** Converts a [SourceCatalogEntry] (the multi-source catalog model) into the legacy
  *  [CatalogGame] shape used for installed-app matching/mapping. Top-level + internal so it's

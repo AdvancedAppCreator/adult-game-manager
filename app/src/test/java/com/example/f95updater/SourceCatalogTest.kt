@@ -99,6 +99,54 @@ class SourceCatalogTest {
     }
 
     @Test
+    fun catalogDateParsingSupportsAllSourceTimestampFormats() {
+        val expected = parseIsoEpochSeconds("2026-07-13T16:48:00Z")
+
+        assertEquals(expected, parseIsoEpochSeconds("2026-07-13T16:48:00+00:00"))
+        assertEquals(expected, parseIsoEpochSeconds("2026-07-13T16:48:00"))
+        assertEquals(
+            parseIsoEpochSeconds("2026-07-13T00:00:00Z"),
+            parseIsoEpochSeconds("2026-07-13"),
+        )
+    }
+
+    @Test
+    fun groupedDateDisplayUsesTheMemberThatSuppliedTheSortDate() {
+        SourceRegistry.update(
+            listOf(
+                CatalogSourceInfo(id = SOURCE_F95ZONE, priority = 100),
+                CatalogSourceInfo(id = "kimochi", priority = 10),
+            ),
+        )
+        val representative = SourceCatalogEntry(
+            source = SOURCE_F95ZONE,
+            sourceId = "1",
+            canonicalUrl = "https://f95zone.to/threads/1/",
+            title = "Example",
+            modifiedAt = "2026-07-28T09:57:00Z",
+        )
+        val newestUpdate = SourceCatalogEntry(
+            source = "kimochi",
+            sourceId = "2",
+            canonicalUrl = "https://kimochi.info/example/",
+            title = "Example",
+            modifiedAt = "2026-07-31T08:28:48Z",
+        )
+
+        val display = CatalogGroupPresentation.of(
+            agmGroupId = "g-example",
+            members = listOf(representative, newestUpdate),
+            sortKey = CatalogSortKey.Updated,
+            sortDateEpochSeconds = parseIsoEpochSeconds(newestUpdate.modifiedAt),
+        )
+
+        assertEquals(representative, display.representative)
+        assertEquals(newestUpdate, display.sortDateMember)
+        assertEquals("Updated", display.sortDateLabel)
+        assertEquals(newestUpdate.modifiedAt, display.sortDateValue)
+    }
+
+    @Test
     fun exactTitleDuplicatesPreferOneUniqueHighestPrioritySource() {
         SourceRegistry.update(
             listOf(

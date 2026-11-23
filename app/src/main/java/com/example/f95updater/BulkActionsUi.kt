@@ -322,8 +322,10 @@ internal fun BulkActionsHost(
     ) { result ->
         val parsed = WinlatorApi.parseResult(result.resultCode, result.data)
         val head = interactiveQueue.firstOrNull()
-        if (head?.installed?.source == AppSource.Managed &&
-            parsed is WinlatorApi.OperationResult.Success
+        if (
+            head?.installed?.source == AppSource.Managed &&
+            (parsed is WinlatorApi.OperationResult.Success ||
+                winlatorDeleteTargetAlreadyAbsent(parsed))
         ) {
             scope.launch {
                 val deleted = runCatching {
@@ -332,7 +334,10 @@ internal fun BulkActionsHost(
                 advance(!deleted)
             }
         } else {
-            advance(parsed is WinlatorApi.OperationResult.Failure)
+            advance(
+                parsed is WinlatorApi.OperationResult.Failure &&
+                    !winlatorDeleteTargetAlreadyAbsent(parsed),
+            )
         }
     }
     val androidLauncher = rememberLauncherForActivityResult(
@@ -347,8 +352,15 @@ internal fun BulkActionsHost(
         when (head.installed.source) {
             AppSource.Managed -> {
                 val gid = head.installed.winlatorGameId
-                if (gid != null && WinlatorClient.isInstalled(context.applicationContext)) {
-                    runCatching { winlatorLauncher.launch(WinlatorApi.delete(gid)) }
+                if (
+                    managedDeleteNeedsWinlatorRoundTrip(
+                        head.installed,
+                        WinlatorClient.isInstalled(context.applicationContext),
+                    )
+                ) {
+                    runCatching {
+                        winlatorLauncher.launch(WinlatorApi.delete(requireNotNull(gid)))
+                    }
                         .onFailure { advance(true) }
                 } else {
                     val deleted = runCatching {

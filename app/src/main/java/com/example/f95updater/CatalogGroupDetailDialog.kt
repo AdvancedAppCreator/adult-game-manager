@@ -46,7 +46,8 @@ internal fun CatalogGroupDetailDialog(
     val wideDialog = configuration.screenWidthDp >= 700 || configuration.screenWidthDp > configuration.screenHeightDp
 
     var selectedIndex by remember(group.agmGroupId) {
-        mutableStateOf(members.indexOf(group.representative).coerceAtLeast(0))
+        val initialMember = group.sortDateMember ?: group.representative
+        mutableStateOf(members.indexOf(initialMember).coerceAtLeast(0))
     }
     val safeIndex = selectedIndex.coerceIn(0, members.size - 1)
     val game = members[safeIndex]

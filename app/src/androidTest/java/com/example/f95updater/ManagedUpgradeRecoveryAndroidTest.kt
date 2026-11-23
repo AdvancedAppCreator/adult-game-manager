@@ -24,6 +24,8 @@ class ManagedUpgradeRecoveryAndroidTest {
     private val json = Json { ignoreUnknownKeys = true }
     private val createdIds = mutableListOf<String>()
     private lateinit var root: File
+    private val missingReader: ManagedUpgradeWinlatorReader =
+        { _, _ -> ManagedUpgradeWinlatorRead.Missing }
 
     @Before
     fun setUp() {
@@ -41,6 +43,8 @@ class ManagedUpgradeRecoveryAndroidTest {
             createdIds.forEach { store.delete(it) }
             ManagedUpgradePendingStore.clear(context)
             root.deleteRecursively()
+            File(context.filesDir, "upgrade_recovery_backups").deleteRecursively()
+            File(context.filesDir, "auto_backups").deleteRecursively()
         }
     }
 
@@ -154,7 +158,7 @@ class ManagedUpgradeRecoveryAndroidTest {
     }
 
     @Test
-    fun unknownWinlatorLocationKeepsBothFoldersAndJournal() = runBlocking {
+    fun unknownWinlatorLocationOffersNoUnverifiedChoice() = runBlocking {
         val oldRoot = gameFolder("old-winlator")
         val newRoot = gameFolder("new-winlator")
         val game = createGame(oldRoot)
@@ -188,13 +192,283 @@ class ManagedUpgradeRecoveryAndroidTest {
         )
         ManagedUpgradePendingStore.save(context, state)
 
-        val outcome = recoverPendingManagedUpgrade(context)
+        val outcome = recoverPendingManagedUpgrade(context) { _, _ ->
+            ManagedUpgradeWinlatorRead.Found(
+                WinlatorApi.ManagedGame.parse(
+                    org.json.JSONObject(
+                        """
+                        {
+                          "id": "missing-winlator-game",
+                          "title": "Recovery Game",
+                          "gamePath": "${File(root, "third").absolutePath}",
+                          "executablePath": "${File(root, "third/Game.exe").absolutePath}"
+                        }
+                        """.trimIndent(),
+                    ),
+                ),
+            )
+        }
 
-        assertTrue(outcome is ManagedUpgradeRecoveryOutcome.Failed)
+        assertTrue(outcome is ManagedUpgradeRecoveryOutcome.NeedsUserAction)
+        assertTrue((outcome as ManagedUpgradeRecoveryOutcome.NeedsUserAction).issue.choices.isEmpty())
         assertTrue(oldRoot.isDirectory)
         assertTrue(newRoot.isDirectory)
         assertEquals(oldRoot.absolutePath, ManagedGameStore(context).find(game.id)?.storagePath)
         assertEquals(state, ManagedUpgradePendingStore.load(context))
+    }
+
+    @Test
+    fun missingWinlatorEntryCanKeepTheOnlyExistingUpgradedFolder() = runBlocking {
+        val oldRoot = gameFolder("old-missing")
+        val newRoot = gameFolder("new-missing")
+        val game = createGame(oldRoot)
+        val newExecutable = File(newRoot, "Game.exe").apply { writeText("new") }
+        val replacement = game.copy(
+            canonicalPath = canonicalManagedGamePath(newRoot.absolutePath),
+            storagePath = newRoot.absolutePath,
+            storageFolderName = newRoot.name,
+            defaultRunner = ManagedRunnerKind.Winlator,
+            runnerBindings = listOf(
+                ManagedRunnerBinding.Winlator(
+                    managedId = "deleted-winlator-game",
+                    executablePath = newExecutable.absolutePath,
+                ),
+            ),
+        )
+        val state = pendingState(
+            phase = ManagedUpgradePhase.WinlatorRequested,
+            game = game,
+            newRoot = newRoot,
+            replacement = replacement,
+        ).copy(
+            winlator = ManagedUpgradeWinlatorPlan(
+                winlatorGameId = "deleted-winlator-game",
+                oldGamePath = oldRoot.absolutePath,
+                oldExecutablePath = File(oldRoot, "Game.exe").absolutePath,
+                newGamePath = newRoot.absolutePath,
+                newExecutablePath = newExecutable.absolutePath,
+            ),
+        )
+        oldRoot.deleteRecursively()
+        assertTrue(ManagedGameStore(context).delete(game.id))
+        ManagedUpgradePendingStore.save(context, state)
+        val pending = recoverPendingManagedUpgrade(context, missingReader)
+
+        assertTrue(pending is ManagedUpgradeRecoveryOutcome.NeedsUserAction)
+        val issue = (pending as ManagedUpgradeRecoveryOutcome.NeedsUserAction).issue
+        assertEquals(setOf(ManagedUpgradeRecoveryChoice.KeepUpgraded), issue.choices)
+
+        val resolved = resolvePendingManagedUpgrade(
+            context,
+            issue.journalSavedAt,
+            ManagedUpgradeRecoveryChoice.KeepUpgraded,
+            missingReader,
+        )
+
+        assertTrue(resolved is ManagedUpgradeRecoveryOutcome.Completed)
+        val stored = requireNotNull(ManagedGameStore(context).find(game.id))
+        assertEquals(newRoot.absolutePath, stored.storagePath)
+        val binding = stored.runnerBindings.filterIsInstance<ManagedRunnerBinding.Winlator>().single()
+        assertEquals(WINLATOR_REGISTRATION_MISSING, binding.state)
+        assertNull(ManagedUpgradePendingStore.load(context))
+    }
+
+    @Test
+    fun missingWinlatorEntryCanExplicitlyKeepTheOriginalFolder() = runBlocking {
+        val oldRoot = gameFolder("old-keep")
+        val newRoot = gameFolder("new-discard")
+        val game = createGame(oldRoot)
+        val newExecutable = File(newRoot, "Game.exe").apply { writeText("new") }
+        val replacement = game.copy(
+            canonicalPath = canonicalManagedGamePath(newRoot.absolutePath),
+            storagePath = newRoot.absolutePath,
+            storageFolderName = newRoot.name,
+            defaultRunner = ManagedRunnerKind.Winlator,
+            runnerBindings = listOf(
+                ManagedRunnerBinding.Winlator(
+                    managedId = "deleted-winlator-game",
+                    executablePath = newExecutable.absolutePath,
+                ),
+            ),
+        )
+        val state = pendingState(
+            phase = ManagedUpgradePhase.WinlatorRequested,
+            game = game,
+            newRoot = newRoot,
+            replacement = replacement,
+        ).copy(
+            winlator = ManagedUpgradeWinlatorPlan(
+                winlatorGameId = "deleted-winlator-game",
+                oldGamePath = oldRoot.absolutePath,
+                oldExecutablePath = File(oldRoot, "Game.exe").absolutePath,
+                newGamePath = newRoot.absolutePath,
+                newExecutablePath = newExecutable.absolutePath,
+            ),
+        )
+        ManagedUpgradePendingStore.save(context, state)
+        val issue = (
+            recoverPendingManagedUpgrade(context, missingReader) as
+                ManagedUpgradeRecoveryOutcome.NeedsUserAction
+            ).issue
+
+        val resolved = resolvePendingManagedUpgrade(
+            context,
+            issue.journalSavedAt,
+            ManagedUpgradeRecoveryChoice.KeepOriginal,
+            missingReader,
+        )
+
+        assertTrue(resolved is ManagedUpgradeRecoveryOutcome.Discarded)
+        assertTrue(oldRoot.isDirectory)
+        assertFalse(newRoot.exists())
+        assertEquals(oldRoot.absolutePath, ManagedGameStore(context).find(game.id)?.storagePath)
+        assertNull(ManagedUpgradePendingStore.load(context))
+    }
+
+    @Test
+    fun conflictCanAdoptTheExistingRecord() = runBlocking {
+        val fixture = conflictFixture("adopt")
+        val issue = (
+            recoverPendingManagedUpgrade(context, missingReader) as
+                ManagedUpgradeRecoveryOutcome.NeedsUserAction
+            ).issue
+
+        val resolved = resolvePendingManagedUpgrade(
+            context,
+            issue.journalSavedAt,
+            ManagedUpgradeRecoveryChoice.AdoptExistingRecord,
+            missingReader,
+            fixture.conflict.id,
+        )
+
+        assertTrue(resolved is ManagedUpgradeRecoveryOutcome.Resolved)
+        assertNull(ManagedGameStore(context).find(fixture.original.id))
+        val adopted = requireNotNull(ManagedGameStore(context).find(fixture.conflict.id))
+        assertEquals(fixture.newRoot.absolutePath, adopted.storagePath)
+        assertEquals("2.0", adopted.versionName)
+        assertEquals(
+            WINLATOR_REGISTRATION_MISSING,
+            adopted.runnerBindings.filterIsInstance<ManagedRunnerBinding.Winlator>().single().state,
+        )
+        assertNull(ManagedUpgradePendingStore.load(context))
+    }
+
+    @Test
+    fun conflictCanUseTheJournaledRecordWithoutDeletingFiles() = runBlocking {
+        val fixture = conflictFixture("journal")
+        val issue = (
+            recoverPendingManagedUpgrade(context, missingReader) as
+                ManagedUpgradeRecoveryOutcome.NeedsUserAction
+            ).issue
+
+        val resolved = resolvePendingManagedUpgrade(
+            context,
+            issue.journalSavedAt,
+            ManagedUpgradeRecoveryChoice.UseJournaledRecord,
+            missingReader,
+        )
+
+        assertTrue(resolved is ManagedUpgradeRecoveryOutcome.Resolved)
+        assertNull(ManagedGameStore(context).find(fixture.conflict.id))
+        val restored = requireNotNull(ManagedGameStore(context).find(fixture.original.id))
+        assertEquals(fixture.newRoot.absolutePath, restored.storagePath)
+        assertTrue(fixture.newRoot.isDirectory)
+        assertNull(ManagedUpgradePendingStore.load(context))
+    }
+
+    @Test
+    fun conflictCanKeepBothWithAHashVerifiedFolderCopy() = runBlocking {
+        val fixture = conflictFixture("both")
+        val issue = (
+            recoverPendingManagedUpgrade(context, missingReader) as
+                ManagedUpgradeRecoveryOutcome.NeedsUserAction
+            ).issue
+
+        val resolved = resolvePendingManagedUpgrade(
+            context,
+            issue.journalSavedAt,
+            ManagedUpgradeRecoveryChoice.KeepBoth,
+            missingReader,
+        )
+
+        assertTrue(resolved is ManagedUpgradeRecoveryOutcome.Resolved)
+        val existing = requireNotNull(ManagedGameStore(context).find(fixture.conflict.id))
+        val recovered = requireNotNull(ManagedGameStore(context).find(fixture.original.id))
+        assertEquals(fixture.newRoot.absolutePath, existing.storagePath)
+        assertTrue(existing.storagePath != recovered.storagePath)
+        assertTrue(File(recovered.storagePath).isDirectory)
+        assertEquals(
+            File(fixture.newRoot, "Game.exe").readBytes().toList(),
+            File(recovered.storagePath, "Game.exe").readBytes().toList(),
+        )
+        assertNull(ManagedUpgradePendingStore.load(context))
+    }
+
+    @Test
+    fun conflictCanArchiveTheTransactionWithoutChangingRecordsOrFiles() = runBlocking {
+        val fixture = conflictFixture("archive")
+        val issue = (
+            recoverPendingManagedUpgrade(context, missingReader) as
+                ManagedUpgradeRecoveryOutcome.NeedsUserAction
+            ).issue
+
+        val resolved = resolvePendingManagedUpgrade(
+            context,
+            issue.journalSavedAt,
+            ManagedUpgradeRecoveryChoice.ArchiveTransaction,
+            missingReader,
+        )
+
+        assertTrue(resolved is ManagedUpgradeRecoveryOutcome.Resolved)
+        assertEquals(fixture.conflict, ManagedGameStore(context).find(fixture.conflict.id))
+        assertTrue(fixture.newRoot.isDirectory)
+        assertNull(ManagedUpgradePendingStore.load(context))
+    }
+
+    private data class ConflictFixture(
+        val original: ManagedGame,
+        val conflict: ManagedGame,
+        val newRoot: File,
+    )
+
+    private suspend fun conflictFixture(name: String): ConflictFixture {
+        val oldRoot = gameFolder("old-conflict-$name")
+        val newRoot = gameFolder("new-conflict-$name")
+        val original = createGame(oldRoot, "Journaled Game")
+        val newExecutable = File(newRoot, "Game.exe").apply { writeText("verified-$name") }
+        val replacement = original.copy(
+            canonicalPath = canonicalManagedGamePath(newRoot.absolutePath),
+            storagePath = newRoot.absolutePath,
+            storageFolderName = newRoot.name,
+            label = "Journaled Game",
+            versionName = "2.0",
+            defaultRunner = ManagedRunnerKind.Winlator,
+            runnerBindings = listOf(
+                ManagedRunnerBinding.Winlator(
+                    managedId = "deleted-winlator-$name",
+                    executablePath = newExecutable.absolutePath,
+                ),
+            ),
+        )
+        val state = pendingState(
+            phase = ManagedUpgradePhase.WinlatorRequested,
+            game = original,
+            newRoot = newRoot,
+            replacement = replacement,
+        ).copy(
+            winlator = ManagedUpgradeWinlatorPlan(
+                winlatorGameId = "deleted-winlator-$name",
+                oldGamePath = oldRoot.absolutePath,
+                oldExecutablePath = File(oldRoot, "Game.exe").absolutePath,
+                newGamePath = newRoot.absolutePath,
+                newExecutablePath = newExecutable.absolutePath,
+            ),
+        )
+        oldRoot.deleteRecursively()
+        assertTrue(ManagedGameStore(context).delete(original.id))
+        val conflict = createGame(newRoot, "Existing Game")
+        ManagedUpgradePendingStore.save(context, state)
+        return ConflictFixture(original, conflict, newRoot)
     }
 
     private fun gameFolder(name: String): File =
@@ -203,12 +477,15 @@ class ManagedUpgradeRecoveryAndroidTest {
             File(this, "Game.sh").writeText("#!/bin/sh")
         }
 
-    private suspend fun createGame(folder: File): ManagedGame {
+    private suspend fun createGame(
+        folder: File,
+        label: String = "Recovery Game",
+    ): ManagedGame {
         val game = ManagedGameStore(context).create(
             ManagedGameDraft(
                 storagePath = folder.absolutePath,
                 storageFolderName = folder.name,
-                label = "Recovery Game",
+                label = label,
                 versionName = "1.0",
                 defaultRunner = ManagedRunnerKind.JoiPlay,
                 runnerBindings = listOf(

@@ -1533,6 +1533,9 @@ private class InstalledScreenState {
     var extractTarget by mutableStateOf<InstallRouting.Target?>(null)
     var pendingArchiveDestination by mutableStateOf<PendingArchiveDestination?>(null)
     var upgradePrompt by mutableStateOf<ManagedUpgradePrompt?>(null)
+    var managedUpgradeRecovery by mutableStateOf<ManagedUpgradeRecoveryIssue?>(null)
+    var managedUpgradeRecoveryBusy by mutableStateOf(false)
+    var managedUpgradeRecoveryProgress by mutableStateOf<ManagedUpgradeRecoveryProgress?>(null)
     var archiveAnalysisInProgress by mutableStateOf<java.io.File?>(null)
     var winlatorExecutableCandidate by mutableStateOf<WinlatorExecutableCandidate?>(null)
     var managedRunnerInspection by mutableStateOf<ManagedGameInspection?>(null)
@@ -2513,6 +2516,9 @@ fun InstalledScreen(
         when (val recovery = upgradeRecovery) {
             ManagedUpgradeRecoveryOutcome.None -> Unit
             is ManagedUpgradeRecoveryOutcome.Discarded -> st.snackbarMsg = recovery.reason
+            is ManagedUpgradeRecoveryOutcome.Resolved -> st.snackbarMsg = recovery.message
+            is ManagedUpgradeRecoveryOutcome.NeedsUserAction ->
+                st.managedUpgradeRecovery = recovery.issue
             is ManagedUpgradeRecoveryOutcome.Failed -> st.snackbarMsg = recovery.message
             is ManagedUpgradeRecoveryOutcome.Completed -> st.snackbarMsg =
                 "Finished the interrupted upgrade of ${recovery.result.label}."
@@ -2846,6 +2852,24 @@ fun InstalledScreen(
         }
     }
 
+    fun deleteManagedLocally(app: InstalledApp) {
+        scope.launch {
+            val outcome = runCatching {
+                deleteManagedGameFilesAndRecord(context.applicationContext, app)
+            }.onFailure {
+                AppLog.w("Delete", "Managed delete refused for ${app.label}", it)
+            }
+            st.snackbarMsg = if (outcome.getOrDefault(false)) {
+                st.apps = scanInstalledLibrary(context)
+                GameStorageSizeWork.enqueueImmediate(context.applicationContext)
+                "Deleted ${app.label} and all configured runner data."
+            } else {
+                outcome.exceptionOrNull()?.message
+                    ?: "Could not delete ${app.label}'s files."
+            }
+        }
+    }
+
     val winlatorResultLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -2872,6 +2896,33 @@ fun InstalledScreen(
                     }
                     st.managedEngineUpdateProgress = null
                 }
+            }
+            return@rememberLauncherForActivityResult
+        }
+        if (
+            pending?.kind == WinlatorOperationKind.Delete &&
+            parsed is WinlatorApi.OperationResult.Failure &&
+            winlatorDeleteTargetAlreadyAbsent(parsed)
+        ) {
+            AppLog.i(
+                "Winlator",
+                "Delete target already absent game=${pending.gameId} managed=${pending.managedGameId}",
+            )
+            if (pending.managedGameId != null && pending.deleteSharedFiles) {
+                val app = st.apps.firstOrNull { it.managedGameId == pending.managedGameId }
+                if (app == null) {
+                    st.snackbarMsg = "Winlator was already removed, but AGM could not find the managed game record."
+                } else {
+                    deleteManagedLocally(app)
+                }
+            } else {
+                winlatorRefreshSequence++
+                st.pendingWinlatorRefresh = PendingWinlatorRefresh(
+                    sequence = winlatorRefreshSequence,
+                    gameId = pending.gameId,
+                    removeGame = true,
+                )
+                st.snackbarMsg = "${pending.title} was already removed from Winlator."
             }
             return@rememberLauncherForActivityResult
         }
@@ -2919,24 +2970,11 @@ fun InstalledScreen(
                     pending.managedGameId != null &&
                     pending.deleteSharedFiles
                 ) {
-                    scope.launch {
-                        val app = st.apps.firstOrNull { it.managedGameId == pending.managedGameId }
-                        if (app == null) {
-                            st.snackbarMsg = "Winlator was removed, but AGM could not find the managed game record."
-                            return@launch
-                        }
-                        val deleted = runCatching {
-                            deleteManagedGameFilesAndRecord(context.applicationContext, app)
-                        }.onFailure {
-                            AppLog.w("Delete", "Managed delete refused for ${app.label}", it)
-                        }.getOrDefault(false)
-                        if (!deleted) {
-                            st.snackbarMsg = "Winlator was removed, but AGM could not delete ${app.label}'s files."
-                            return@launch
-                        }
-                        st.apps = scanInstalledLibrary(context)
-                        GameStorageSizeWork.enqueueImmediate(context.applicationContext)
-                        st.snackbarMsg = "Deleted ${app.label} and all configured runner data."
+                    val app = st.apps.firstOrNull { it.managedGameId == pending.managedGameId }
+                    if (app == null) {
+                        st.snackbarMsg = "Winlator was removed, but AGM could not find the managed game record."
+                    } else {
+                        deleteManagedLocally(app)
                     }
                 }
                 if (
@@ -8760,6 +8798,261 @@ fun InstalledScreen(
             confirmButton = { },
         )
     }
+    st.managedUpgradeRecovery?.let { issue ->
+        fun runRecovery(action: suspend () -> ManagedUpgradeRecoveryOutcome) {
+            if (st.managedUpgradeRecoveryBusy) return
+            st.managedUpgradeRecoveryBusy = true
+            st.managedUpgradeRecoveryProgress = null
+            scope.launch {
+                val outcome = withContext(Dispatchers.IO) { action() }
+                st.managedUpgradeRecoveryBusy = false
+                st.managedUpgradeRecoveryProgress = null
+                when (outcome) {
+                    ManagedUpgradeRecoveryOutcome.None -> {
+                        st.managedUpgradeRecovery = null
+                        st.apps = scanInstalledLibrary(context)
+                    }
+                    is ManagedUpgradeRecoveryOutcome.Completed -> {
+                        st.managedUpgradeRecovery = null
+                        st.apps = scanInstalledLibrary(context)
+                        val app = st.apps.firstOrNull {
+                            it.managedGameId == outcome.result.managedGameId
+                        }
+                        if (app?.winlatorState == WINLATOR_REGISTRATION_MISSING) {
+                            when (val eligibility = portableWinlatorRecoveryCandidate(app)) {
+                                is WinlatorPortableRecoveryEligibility.Eligible ->
+                                    st.pendingAutomaticWinlatorRecovery = eligibility.candidate
+                                is WinlatorPortableRecoveryEligibility.Ineligible ->
+                                    st.snackbarMsg = eligibility.message
+                            }
+                        } else {
+                            st.snackbarMsg =
+                                "Finished the interrupted update of ${outcome.result.label}."
+                        }
+                    }
+                    is ManagedUpgradeRecoveryOutcome.Discarded -> {
+                        st.managedUpgradeRecovery = null
+                        st.apps = scanInstalledLibrary(context)
+                        st.snackbarMsg = outcome.reason
+                    }
+                    is ManagedUpgradeRecoveryOutcome.Resolved -> {
+                        st.managedUpgradeRecovery = null
+                        st.apps = scanInstalledLibrary(context)
+                        val app = outcome.managedGameId?.let { managedGameId ->
+                            st.apps.firstOrNull { it.managedGameId == managedGameId }
+                        }
+                        if (app?.winlatorState == WINLATOR_REGISTRATION_MISSING) {
+                            when (val eligibility = portableWinlatorRecoveryCandidate(app)) {
+                                is WinlatorPortableRecoveryEligibility.Eligible ->
+                                    st.pendingAutomaticWinlatorRecovery = eligibility.candidate
+                                is WinlatorPortableRecoveryEligibility.Ineligible ->
+                                    st.snackbarMsg = eligibility.message
+                            }
+                        } else {
+                            st.snackbarMsg = outcome.message
+                        }
+                    }
+                    is ManagedUpgradeRecoveryOutcome.NeedsUserAction ->
+                        st.managedUpgradeRecovery = outcome.issue
+                    is ManagedUpgradeRecoveryOutcome.Failed ->
+                        st.snackbarMsg = outcome.message
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Finish interrupted update") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(issue.message)
+                    Text(
+                        "Original folder: " +
+                            if (issue.oldFolderExists) issue.oldRootPath else "missing",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Upgraded folder: " +
+                            if (issue.newFolderExists) issue.newRootPath else "missing",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (issue.choices.isEmpty()) {
+                        Text(
+                            "AGM will not change either folder until Winlator can be verified.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    issue.conflicts.forEach { conflict ->
+                        Surface(
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(10.dp)) {
+                                Text(conflict.label, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    conflict.versionName.ifBlank { "Version unknown" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Text(
+                                    conflict.storagePath,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    st.managedUpgradeRecoveryProgress?.let { progress ->
+                        Text(progress.message)
+                        if (progress.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    (progress.copiedBytes.toFloat() / progress.totalBytes)
+                                        .coerceIn(0f, 1f)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (st.managedUpgradeRecoveryBusy) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                } else {
+                    Column(horizontalAlignment = Alignment.End) {
+                        if (ManagedUpgradeRecoveryChoice.KeepUpgraded in issue.choices) {
+                            TextButton(
+                                onClick = {
+                                    runRecovery {
+                                        resolvePendingManagedUpgrade(
+                                            context.applicationContext,
+                                            issue.journalSavedAt,
+                                            ManagedUpgradeRecoveryChoice.KeepUpgraded,
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("Keep upgraded folder")
+                            }
+                        }
+                        if (ManagedUpgradeRecoveryChoice.KeepOriginal in issue.choices) {
+                            TextButton(
+                                onClick = {
+                                    runRecovery {
+                                        resolvePendingManagedUpgrade(
+                                            context.applicationContext,
+                                            issue.journalSavedAt,
+                                            ManagedUpgradeRecoveryChoice.KeepOriginal,
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("Keep original folder")
+                            }
+                        }
+                        if (ManagedUpgradeRecoveryChoice.AdoptExistingRecord in issue.choices) {
+                            issue.conflicts.forEach { conflict ->
+                                TextButton(
+                                    onClick = {
+                                        runRecovery {
+                                            resolvePendingManagedUpgrade(
+                                                context.applicationContext,
+                                                issue.journalSavedAt,
+                                                ManagedUpgradeRecoveryChoice.AdoptExistingRecord,
+                                                conflict.managedGameId,
+                                                onProgress = {
+                                                    rootView.post {
+                                                        st.managedUpgradeRecoveryProgress = it
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    },
+                                ) {
+                                    Text("Use existing ${conflict.label}")
+                                }
+                            }
+                        }
+                        if (ManagedUpgradeRecoveryChoice.UseJournaledRecord in issue.choices) {
+                            TextButton(
+                                onClick = {
+                                    runRecovery {
+                                        resolvePendingManagedUpgrade(
+                                            context.applicationContext,
+                                            issue.journalSavedAt,
+                                            ManagedUpgradeRecoveryChoice.UseJournaledRecord,
+                                            onProgress = {
+                                                rootView.post {
+                                                    st.managedUpgradeRecoveryProgress = it
+                                                }
+                                            },
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("Use interrupted-update record")
+                            }
+                        }
+                        if (ManagedUpgradeRecoveryChoice.KeepBoth in issue.choices) {
+                            TextButton(
+                                onClick = {
+                                    runRecovery {
+                                        resolvePendingManagedUpgrade(
+                                            context.applicationContext,
+                                            issue.journalSavedAt,
+                                            ManagedUpgradeRecoveryChoice.KeepBoth,
+                                            onProgress = {
+                                                rootView.post {
+                                                    st.managedUpgradeRecoveryProgress = it
+                                                }
+                                            },
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("Keep both as separate games")
+                            }
+                        }
+                        if (ManagedUpgradeRecoveryChoice.ArchiveTransaction in issue.choices) {
+                            TextButton(
+                                onClick = {
+                                    runRecovery {
+                                        resolvePendingManagedUpgrade(
+                                            context.applicationContext,
+                                            issue.journalSavedAt,
+                                            ManagedUpgradeRecoveryChoice.ArchiveTransaction,
+                                            onProgress = {
+                                                rootView.post {
+                                                    st.managedUpgradeRecoveryProgress = it
+                                                }
+                                            },
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("Archive transaction only")
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                runRecovery {
+                                    recoverPendingManagedUpgrade(context.applicationContext)
+                                }
+                            },
+                        ) {
+                            Text("Retry validation")
+                        }
+                        TextButton(onClick = { st.managedUpgradeRecovery = null }) {
+                            Text("Decide later")
+                        }
+                    }
+                }
+            },
+        )
+    }
     st.upgradePrompt?.let { prompt ->
         AlertDialog(
             onDismissRequest = { st.upgradePrompt = null },
@@ -9453,26 +9746,20 @@ fun InstalledScreen(
             confirmButton = {
                 TextButton(onClick = {
                     val app = row.installed
-                    val gameId = app.winlatorGameId ?: return@TextButton
                     st.winlatorDeleteConfirm = null
                     if (
                         app.source == AppSource.Managed &&
-                        !WinlatorClient.isInstalled(context.applicationContext)
+                        !managedDeleteNeedsWinlatorRoundTrip(
+                            app,
+                            WinlatorClient.isInstalled(context.applicationContext),
+                        )
                     ) {
-                        scope.launch {
-                            val outcome = runCatching {
-                                deleteManagedGameFilesAndRecord(context.applicationContext, app)
-                            }.onFailure {
-                                AppLog.w("Delete", "Managed delete refused for ${app.label}", it)
-                            }
-                            st.snackbarMsg = if (outcome.getOrDefault(false)) {
-                                st.apps = scanInstalledLibrary(context)
-                                "Deleted ${app.label}."
-                            } else {
-                                outcome.exceptionOrNull()?.message
-                                    ?: "Could not delete ${app.label}'s files."
-                            }
-                        }
+                        deleteManagedLocally(app)
+                        return@TextButton
+                    }
+                    val gameId = app.winlatorGameId
+                    if (gameId.isNullOrBlank()) {
+                        st.snackbarMsg = "${app.label} has no Winlator game ID to delete."
                         return@TextButton
                     }
                     st.pendingWinlatorOperation = PendingWinlatorOperation(

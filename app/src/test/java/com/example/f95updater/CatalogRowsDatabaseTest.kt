@@ -354,6 +354,45 @@ class CatalogRowsDatabaseTest {
             )
             assertEquals(listOf("g-match"), query.loadGroups(0, 10).groups.map { it.agmGroupId })
         }
+
+    }
+
+    @Test
+    fun dateSortUsesChronologicalInstantsInsteadOfRawIsoText() {
+        val database = buildDatabase(
+            listOf(
+                row(
+                    "kimochi",
+                    "offset",
+                    "Earlier despite larger local clock",
+                    publishedAt = "2026-07-13T16:57:11+07:00",
+                    modifiedAt = "2026-07-13T16:57:11+07:00",
+                    agmGroupId = "g-offset",
+                ),
+                row(
+                    SOURCE_F95ZONE,
+                    "utc",
+                    "Later UTC instant",
+                    publishedAt = "2026-07-13T16:48:00Z",
+                    modifiedAt = "2026-07-13T16:48:00Z",
+                    agmGroupId = "g-utc",
+                ),
+            ),
+        )
+
+        listOf(CatalogSortKey.Updated, CatalogSortKey.Newest).forEach { sortKey ->
+            CatalogRowsDatabaseStore.openQuery(
+                database,
+                defaultFilter(sortKey = sortKey, sortDesc = true),
+            ).use { query ->
+                val groups = query.loadGroups(0, 10).groups
+                assertEquals(listOf("g-utc", "g-offset"), groups.map { it.agmGroupId })
+                assertEquals(
+                    parseIsoEpochSeconds("2026-07-13T16:48:00Z"),
+                    groups.first().sortDateEpochSeconds,
+                )
+            }
+        }
     }
 
     @Test

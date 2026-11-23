@@ -61,6 +61,8 @@ internal data class CatalogRowsPage(
 internal data class CatalogRowsGroup(
     val agmGroupId: String,
     val members: List<SourceCatalogEntry>,
+    /** Exact aggregate date value used to rank this group for date sorts. */
+    val sortDateEpochSeconds: Long = 0L,
 )
 
 internal data class CatalogRowsGroupPage(
@@ -91,7 +93,7 @@ internal enum class CatalogRowsTempStoreMode(val pragmaValue: String) {
 }
 
 internal object CatalogRowsDatabaseStore {
-    private const val SCHEMA_VERSION = "4"
+    private const val SCHEMA_VERSION = "5"
     private const val META_SCHEMA = "schema"
     private const val META_SIGNATURE = "signature"
     private const val META_CATALOG_VERSION = "catalog_version"
@@ -677,8 +679,8 @@ internal object CatalogRowsDatabaseStore {
                 platforms TEXT NOT NULL,
                 sort_rating REAL NOT NULL,
                 sort_popularity REAL NOT NULL,
-                sort_updated TEXT NOT NULL,
-                sort_newest TEXT NOT NULL,
+                sort_updated INTEGER NOT NULL,
+                sort_newest INTEGER NOT NULL,
                 agm_group_id TEXT NOT NULL,
                 canonical_tags TEXT NOT NULL
             )
@@ -1191,8 +1193,8 @@ internal object CatalogRowsDatabaseStore {
             statement.bindText(binding++, packValues(entry.platforms.map { it.lowercase() }))
             statement.bindDouble(binding++, entry.rating ?: 0.0)
             statement.bindDouble(binding++, entry.popularity ?: 0.0)
-            statement.bindText(binding++, entry.modifiedAt ?: entry.publishedAt ?: "")
-            statement.bindText(binding++, entry.publishedAt ?: entry.modifiedAt ?: "")
+            statement.bindLong(binding++, catalogUpdatedEpochSeconds(entry))
+            statement.bindLong(binding++, catalogPublishedEpochSeconds(entry))
             statement.bindText(binding++, entry.agmGroupId?.takeIf { it.isNotBlank() } ?: key)
             statement.bindText(binding, packValues(entry.canonicalTags.map(String::lowercase)))
         }
@@ -1303,17 +1305,23 @@ internal class CatalogRowsQuery(
         require(offset >= 0) { "Offset must not be negative" }
         require(limit > 0) { "Limit must be positive" }
         val total = queryGroupCount()
-        val orderedIds = buildList(limit) {
+        val groupDateExpression = when (filter.sortKey) {
+            CatalogSortKey.Updated -> "MAX(sort_updated)"
+            CatalogSortKey.Newest -> "MAX(sort_newest)"
+            else -> "0"
+        }
+        val orderedGroups = buildList(limit) {
             connection.prepare(
-                "SELECT agm_group_id FROM catalog_rows $whereSql " +
+                "SELECT agm_group_id, $groupDateExpression FROM catalog_rows $whereSql " +
                     "GROUP BY agm_group_id $groupOrderBySql LIMIT ? OFFSET ?",
             ).use { statement ->
                 bindAll(statement, whereParams)
                 statement.bindInt(whereParams.size + 1, limit)
                 statement.bindInt(whereParams.size + 2, offset)
-                while (statement.step()) add(statement.getText(0))
+                while (statement.step()) add(statement.getText(0) to statement.getLong(1))
             }
         }
+        val orderedIds = orderedGroups.map { it.first }
         if (orderedIds.isEmpty()) return CatalogRowsGroupPage(total, emptyList())
         val membersByGroup = LinkedHashMap<String, MutableList<SourceCatalogEntry>>()
         orderedIds.forEach { membersByGroup[it] = mutableListOf() }
@@ -1329,8 +1337,8 @@ internal class CatalogRowsQuery(
                 )
             }
         }
-        val groups = orderedIds.map { id ->
-            CatalogRowsGroup(id, membersByGroup[id].orEmpty())
+        val groups = orderedGroups.map { (id, sortDateEpochSeconds) ->
+            CatalogRowsGroup(id, membersByGroup[id].orEmpty(), sortDateEpochSeconds)
         }
         return CatalogRowsGroupPage(total, groups)
     }
@@ -1415,12 +1423,16 @@ internal class CatalogRowsQuery(
             whereParams += filter.minPopularity.toDouble()
         }
         filter.updatedSinceIso?.let {
-            clauses += "sort_updated >= ?"
-            whereParams += it
+            parseIsoEpochSeconds(it).takeIf { epoch -> epoch > 0L }?.let { epoch ->
+                clauses += "sort_updated >= ?"
+                whereParams += epoch
+            }
         }
         filter.publishedSinceIso?.let {
-            clauses += "sort_newest >= ?"
-            whereParams += it
+            parseIsoEpochSeconds(it).takeIf { epoch -> epoch > 0L }?.let { epoch ->
+                clauses += "sort_newest >= ?"
+                whereParams += epoch
+            }
         }
         val installedExpression =
             "(" +
@@ -1546,6 +1558,7 @@ internal class CatalogRowsQuery(
             when (value) {
                 is String -> statement.bindText(index + 1, value)
                 is Double -> statement.bindDouble(index + 1, value)
+                is Long -> statement.bindLong(index + 1, value)
                 else -> error("Unsupported catalog rows parameter: ${value::class.java.name}")
             }
         }

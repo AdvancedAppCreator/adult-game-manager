@@ -113,4 +113,41 @@ class ManagedGameRelocationTest {
             )
         }
     }
+
+    @Test
+    fun recoveryRestoresTheJournaledGameWhenItsRecordIsMissing() {
+        val replacement = game(id, "/storage/emulated/0/Games/New", createdAt = 100L)
+
+        val recovered = planRecoveredManagedGameRelocation(
+            emptyList(),
+            "/storage/emulated/0/Games/Old",
+            replacement,
+            now = 4242L,
+        )
+
+        assertEquals(id, recovered.id)
+        assertEquals("/storage/emulated/0/Games/New", recovered.canonicalPath)
+        assertEquals(100L, recovered.createdAt)
+        assertEquals(4242L, recovered.updatedAt)
+    }
+
+    @Test
+    fun recoveryRejectsRestoringOverEitherJournaledFolder() {
+        val replacement = game(id, "/storage/emulated/0/Games/New")
+
+        assertThrows(ManagedGameRelocationException::class.java) {
+            planRecoveredManagedGameRelocation(
+                listOf(game(otherId, "/storage/emulated/0/Games/Old")),
+                "/storage/emulated/0/Games/Old",
+                replacement,
+            )
+        }
+        assertThrows(ManagedGameRelocationException::class.java) {
+            planRecoveredManagedGameRelocation(
+                listOf(game(otherId, "/storage/emulated/0/Games/New")),
+                "/storage/emulated/0/Games/Old",
+                replacement,
+            )
+        }
+    }
 }

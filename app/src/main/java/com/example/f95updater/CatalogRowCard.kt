@@ -124,6 +124,14 @@ internal fun CatalogGroupRowCard(
                              maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
+                group.sortDateValue?.let { value ->
+                    Text(
+                        "${group.sortDateLabel}: ${formatIsoDate(value)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 val tagNames = displayTags(rep, labels).take(6)
                 if (tagNames.isNotEmpty()) {
                     Text(

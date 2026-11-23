@@ -169,20 +169,42 @@ class ManagedGameStore(
     suspend fun relocate(
         expectedOldCanonicalPath: String,
         replacement: ManagedGame,
+    ): ManagedGame = relocate(expectedOldCanonicalPath, replacement, restoreMissingRecord = false)
+
+    suspend fun recoverRelocation(
+        expectedOldCanonicalPath: String,
+        replacement: ManagedGame,
+    ): ManagedGame = relocate(expectedOldCanonicalPath, replacement, restoreMissingRecord = true)
+
+    private suspend fun relocate(
+        expectedOldCanonicalPath: String,
+        replacement: ManagedGame,
+        restoreMissingRecord: Boolean,
     ): ManagedGame = patchJournal.withLifecycleGuard(replacement.id) { patchCleanup ->
         var result: ManagedGame? = null
         appContext.managedGameDataStore.edit { prefs ->
             val envelope = decode(prefs[MANAGED_GAMES_KEY])
-            val relocated = planManagedGameRelocation(
-                envelope.games,
-                expectedOldCanonicalPath,
-                replacement,
-                clock(),
-            )
+            val relocated = if (restoreMissingRecord) {
+                planRecoveredManagedGameRelocation(
+                    envelope.games,
+                    expectedOldCanonicalPath,
+                    replacement,
+                    clock(),
+                )
+            } else {
+                planManagedGameRelocation(
+                    envelope.games,
+                    expectedOldCanonicalPath,
+                    replacement,
+                    clock(),
+                )
+            }
             writeOwnershipMarker(relocated)
             result = relocated
             prefs[MANAGED_GAMES_KEY] = encode(
-                envelope.copy(games = envelope.games.map { if (it.id == relocated.id) relocated else it }),
+                envelope.copy(
+                    games = envelope.games.filterNot { it.id == relocated.id } + relocated,
+                ),
             )
         }
         val relocated = checkNotNull(result)
@@ -196,6 +218,39 @@ class ManagedGameStore(
             )
         }
         relocated
+    }
+
+    suspend fun resolveRecoveryRecord(
+        recovered: ManagedGame,
+        replacedRecordIds: Set<String>,
+    ): ManagedGame = patchJournal.withLifecycleGuards(replacedRecordIds + recovered.id) { patchCleanup ->
+        var replaced = emptyList<ManagedGame>()
+        var result: ManagedGame? = null
+        appContext.managedGameDataStore.edit { prefs ->
+            val envelope = decode(prefs[MANAGED_GAMES_KEY])
+            replaced = envelope.games.filter { it.id in replacedRecordIds }
+            require(replaced.map { it.id }.toSet() == replacedRecordIds) {
+                "A conflicting managed-game record changed before recovery completed."
+            }
+            val retained = envelope.games.filterNot {
+                it.id in replacedRecordIds || it.id == recovered.id
+            }
+            val validated = validateManagedGame(recovered.copy(updatedAt = clock()))
+            require(retained.none { it.canonicalPath == validated.canonicalPath }) {
+                "Another managed game now uses ${validated.canonicalPath}"
+            }
+            writeOwnershipMarker(validated)
+            result = validated
+            prefs[MANAGED_GAMES_KEY] = encode(envelope.copy(games = retained + validated))
+        }
+        replaced.forEach { removed ->
+            patchCleanup.invalidateRollbackPoints(
+                removed.id,
+                removed.canonicalPath,
+                "${removed.label} was archived during interrupted-update recovery.",
+            )
+        }
+        checkNotNull(result)
     }
 
     suspend fun updateWinlatorBindings(

@@ -325,12 +325,17 @@ interface ManagedGamePatchJournal {
     suspend fun <T> withLifecycleGuard(
         managedGameId: String,
         block: suspend (ManagedGamePatchCleanup) -> T,
+    ): T = withLifecycleGuards(setOf(managedGameId), block)
+
+    suspend fun <T> withLifecycleGuards(
+        managedGameIds: Set<String>,
+        block: suspend (ManagedGamePatchCleanup) -> T,
     ): T
 
     /** Used by tests and by callers that must not touch the journal at all. */
     object None : ManagedGamePatchJournal {
-        override suspend fun <T> withLifecycleGuard(
-            managedGameId: String,
+        override suspend fun <T> withLifecycleGuards(
+            managedGameIds: Set<String>,
             block: suspend (ManagedGamePatchCleanup) -> T,
         ): T = block(ManagedGamePatchCleanup { _, _, _ -> })
     }
@@ -347,13 +352,15 @@ fun interface ManagedGamePatchCleanup {
 class PatchTransactionJournal(context: Context) : ManagedGamePatchJournal {
     private val appContext = context.applicationContext
 
-    override suspend fun <T> withLifecycleGuard(
-        managedGameId: String,
+    override suspend fun <T> withLifecycleGuards(
+        managedGameIds: Set<String>,
         block: suspend (ManagedGamePatchCleanup) -> T,
     ): T = PatchInstallTransaction.withJournalLock {
-        // An unreadable journal cannot be proven empty, so it refuses the lifecycle change too.
-        unresolvedPatchBlocker(PatchTransactionStore.load(appContext), managedGameId)?.let {
-            throw ManagedGamePatchTransactionException(it)
+        val records = PatchTransactionStore.load(appContext)
+        managedGameIds.forEach { managedGameId ->
+            unresolvedPatchBlocker(records, managedGameId)?.let {
+                throw ManagedGamePatchTransactionException(it)
+            }
         }
         block(
             ManagedGamePatchCleanup { gameId, canonicalPath, cause ->

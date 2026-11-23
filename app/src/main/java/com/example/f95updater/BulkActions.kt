@@ -73,3 +73,15 @@ internal fun bulkDeleteSummary(total: Int, deleted: Int, failed: Int): String {
     val base = "Deleted $deleted of $total game${if (total == 1) "" else "s"}"
     return if (failed > 0) "$base ($failed failed / skipped)" else base
 }
+
+internal fun managedDeleteNeedsWinlatorRoundTrip(
+    app: InstalledApp,
+    winlatorInstalled: Boolean,
+): Boolean =
+    app.source == AppSource.Managed &&
+        winlatorInstalled &&
+        !app.winlatorGameId.isNullOrBlank() &&
+        app.winlatorState != WINLATOR_REGISTRATION_MISSING
+
+internal fun winlatorDeleteTargetAlreadyAbsent(result: WinlatorApi.OperationResult): Boolean =
+    result is WinlatorApi.OperationResult.Failure && result.code == "GAME_NOT_FOUND"

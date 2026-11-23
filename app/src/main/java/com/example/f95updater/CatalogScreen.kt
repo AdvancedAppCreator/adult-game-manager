@@ -904,8 +904,13 @@ internal fun CatalogScreen(
                         }
                     }
                     items(pagedGroups, key = { it.agmGroupId }) { grp ->
-                        val display = remember(grp) {
-                            CatalogGroupPresentation.of(grp.agmGroupId, grp.members)
+                        val display = remember(grp, sortKey) {
+                            CatalogGroupPresentation.of(
+                                grp.agmGroupId,
+                                grp.members,
+                                sortKey,
+                                grp.sortDateEpochSeconds,
+                            )
                         }
                         CatalogGroupRowCard(
                             group = display,
@@ -1003,7 +1008,14 @@ internal fun CatalogScreen(
     }
 
     detailGroup?.let { grp ->
-        val display = remember(grp) { CatalogGroupPresentation.of(grp.agmGroupId, grp.members) }
+        val display = remember(grp, sortKey) {
+            CatalogGroupPresentation.of(
+                grp.agmGroupId,
+                grp.members,
+                sortKey,
+                grp.sortDateEpochSeconds,
+            )
+        }
         val installedPackageName = remember(grp, mappings, installedPackageNames) {
             installedPackageForCatalogGroup(grp, mappings, installedPackageNames)
         }

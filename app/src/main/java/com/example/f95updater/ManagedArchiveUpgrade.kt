@@ -474,7 +474,7 @@ class ManagedArchiveUpgradeFlow(
     private fun abandonedJournalRefusal(): String? {
         val abandoned = runCatching { ManagedUpgradePendingStore.load(context) }.getOrNull() ?: return null
         return "AGM still holds an unfinished update of ${abandoned.label} (${abandoned.newRootPath}). " +
-            "Restart AGM so it can finish or discard that update before starting another one."
+            "Resolve the interrupted update prompt before starting another one."
     }
 
     /** True while [gen] is still the generation that owns this flow's folders and journal. */
@@ -871,6 +871,12 @@ class ManagedArchiveUpgradeFlow(
                 result = outcome.result
             }
             is ManagedUpgradeRecoveryOutcome.Discarded -> fail(outcome.reason)
+            is ManagedUpgradeRecoveryOutcome.Resolved -> {
+                progress = null
+                currentJob = null
+                pending = null
+            }
+            is ManagedUpgradeRecoveryOutcome.NeedsUserAction -> fail(outcome.issue.message)
             is ManagedUpgradeRecoveryOutcome.Failed -> fail(outcome.message)
         }
     }

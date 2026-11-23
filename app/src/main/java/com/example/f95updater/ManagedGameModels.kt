@@ -283,6 +283,30 @@ fun planManagedGameRelocation(
     )
 }
 
+fun planRecoveredManagedGameRelocation(
+    current: List<ManagedGame>,
+    expectedOldCanonicalPath: String,
+    replacement: ManagedGame,
+    now: Long = System.currentTimeMillis(),
+): ManagedGame {
+    if (current.any { it.id == replacement.id }) {
+        return planManagedGameRelocation(current, expectedOldCanonicalPath, replacement, now)
+    }
+    val oldPath = canonicalManagedGamePath(expectedOldCanonicalPath)
+    val newPath = canonicalManagedGamePath(replacement.storagePath)
+    if (current.any { it.canonicalPath == oldPath || it.canonicalPath == newPath }) {
+        throw ManagedGameRelocationException(
+            "Another managed game already uses the interrupted update's folder.",
+        )
+    }
+    return validateManagedGame(
+        replacement.copy(
+            canonicalPath = newPath,
+            updatedAt = now,
+        ),
+    )
+}
+
 fun upsertManagedGames(
     current: List<ManagedGame>,
     drafts: List<ManagedGameDraft>,

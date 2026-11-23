@@ -3,6 +3,7 @@ package com.example.f95updater
 import android.content.Context
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.io.File
 
 @Serializable
 enum class ManagedUpgradePhase {
@@ -56,6 +57,14 @@ data class ManagedUpgradePendingState(
     val savedAt: Long = System.currentTimeMillis(),
 )
 
+@Serializable
+private data class ManagedUpgradeRecoveryArchive(
+    val archivedAt: Long,
+    val state: ManagedUpgradePendingState,
+    val conflictingGames: List<ManagedGame>,
+    val autoBackupPath: String,
+)
+
 /**
  * Durable record of an in-flight managed-archive upgrade. Unlike [ManagedWinlatorPendingStore] this
  * survives process death indefinitely: it is cleared only after a successful commit or a confirmed
@@ -64,6 +73,8 @@ data class ManagedUpgradePendingState(
 object ManagedUpgradePendingStore {
     private const val PREFS = "managed_upgrade_pending"
     private const val KEY = "upgrade_json"
+    private const val ARCHIVE_DIR = "upgrade_recovery_backups"
+    private const val MAX_ARCHIVES = 5
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -112,5 +123,33 @@ object ManagedUpgradePendingStore {
         } else {
             AppLog.w("ManagedUpgrade", "Could not clear pending upgrade record")
         }
+    }
+
+    fun archive(
+        context: Context,
+        state: ManagedUpgradePendingState,
+        conflictingGames: List<ManagedGame>,
+        autoBackupPath: String,
+    ): String {
+        val directory = File(context.applicationContext.filesDir, ARCHIVE_DIR).apply { mkdirs() }
+        val archivedAt = System.currentTimeMillis()
+        val file = File(directory, "upgrade-recovery-$archivedAt.json")
+        file.writeText(
+            json.encodeToString(
+                ManagedUpgradeRecoveryArchive.serializer(),
+                ManagedUpgradeRecoveryArchive(
+                    archivedAt = archivedAt,
+                    state = state,
+                    conflictingGames = conflictingGames,
+                    autoBackupPath = autoBackupPath,
+                ),
+            ),
+        )
+        directory.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("upgrade-recovery-") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(MAX_ARCHIVES)
+            ?.forEach { it.delete() }
+        return file.absolutePath
     }
 }

@@ -44,8 +44,8 @@ android {
         minSdk = 26
         targetSdk = 34
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 260
-        versionName = "2.10.42"
+        versionCode = 266
+        versionName = "2.10.48"
         ndk {
             // Single-ABI build keeps APK growth ~600 KB. Add armeabi-v7a / x86_64
             // later if anyone runs into "unrar lib unavailable" on older hardware

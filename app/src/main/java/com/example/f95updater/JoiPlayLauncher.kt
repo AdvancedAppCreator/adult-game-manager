@@ -67,29 +67,24 @@ object JoiPlayLauncher {
         val gameId = app.joiPlayGameId ?: app.managedGameId
             ?: return JoiPlayLaunchResult.Failed("Game id missing")
         val folder = app.storagePath ?: return JoiPlayLaunchResult.Failed("Game folder missing")
+        val launchTarget = resolveLaunchTarget(engine, folder, app.joiPlayExecFile)
         val runtimeEngine = JoiPlayPluginRegistry.runtimeEngineType(engine)
         LastPlayedStore.recordLaunch(context, app.packageName)
 
-        val gameJson = JSONObject().apply {
-            put("title", app.label)
-            put("id", gameId)
-            put("folder", folder)
-            put("execFile", app.joiPlayExecFile ?: "")
-            put("type", runtimeEngine)
-        }.toString()
+        val gameJson = gamePayload(app.label, gameId, runtimeEngine, launchTarget)
 
-        val settingsJson = readGameSettings(folder)
+        val settingsJson = readGameSettings(launchTarget.folder)
             ?: app.joiPlaySettingsJson?.trim()?.ifBlank { null }
             ?: "{}"
         val settingsSource = when {
-            java.io.File(folder, "configuration.json").isFile -> "game-folder"
+            File(launchTarget.folder, "configuration.json").isFile -> "game-folder"
             !app.joiPlaySettingsJson.isNullOrBlank() -> "joiback-settings"
             else -> "empty"
         }
         val requestedAction = actionFor(engine)
         AppLog.i(
             "JoiPlayLauncher",
-            "Launching $engine game id=$gameId folder=$folder exec=${app.joiPlayExecFile ?: ""} " +
+            "Launching $engine game id=$gameId folder=${launchTarget.folder} exec=${launchTarget.execFile} " +
                 "settingsSource=$settingsSource settingsLength=${settingsJson.length} via action=$requestedAction"
         )
         AppLog.i("JoiPlayLauncher", "Game payload: $gameJson")
@@ -151,6 +146,36 @@ object JoiPlayLauncher {
         return runCatching { context.startActivity(intent); JoiPlayLaunchResult.Success }
             .getOrElse { JoiPlayLaunchResult.Failed("Launch failed: ${it.message}") }
     }
+
+    internal data class LaunchTarget(val folder: String, val execFile: String)
+
+    internal fun resolveLaunchTarget(engine: String, folder: String, execFile: String?): LaunchTarget {
+        val original = LaunchTarget(folder, execFile.orEmpty())
+        if ((engine != "rpgmmv" && engine != "rpgmmz") || execFile.isNullOrBlank()) return original
+
+        val root = runCatching { File(folder).canonicalFile }.getOrNull() ?: return original
+        val configured = File(execFile)
+        val launchFile = runCatching {
+            (if (configured.isAbsolute) configured else File(root, execFile)).canonicalFile
+        }.getOrNull() ?: return original
+        if (!launchFile.isFile || !launchFile.toPath().startsWith(root.toPath())) return original
+
+        val runtimeFolder = launchFile.parentFile ?: return original
+        return LaunchTarget(runtimeFolder.absolutePath, launchFile.name)
+    }
+
+    internal fun gamePayload(
+        title: String,
+        gameId: String,
+        runtimeEngine: String,
+        target: LaunchTarget,
+    ): String = JSONObject().apply {
+        put("title", title)
+        put("id", gameId)
+        put("folder", target.folder)
+        put("execFile", target.execFile)
+        put("type", runtimeEngine)
+    }.toString()
 
     /**
      * Detects a game's engine version string for plugin recommendation (currently Ren'Py only,

@@ -1,6 +1,8 @@
 package com.example.f95updater
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BulkActionsTest {
@@ -75,5 +77,61 @@ class BulkActionsTest {
             bulkDeleteSummary(BulkTally(3, 3, 1)),
         )
         assertEquals("Deleted 1 of 1 game", bulkDeleteSummary(1, 1, 0))
+    }
+
+    @Test
+    fun managedDeleteSkipsKnownMissingOrUnavailableWinlatorRegistration() {
+        val ready = InstalledApp(
+            packageName = "managed:game",
+            label = "Game",
+            versionName = "",
+            versionCode = 0,
+            source = AppSource.Managed,
+            winlatorGameId = "winlator-id",
+            winlatorState = "ready",
+        )
+
+        assertTrue(managedDeleteNeedsWinlatorRoundTrip(ready, winlatorInstalled = true))
+        assertFalse(
+            managedDeleteNeedsWinlatorRoundTrip(
+                ready.copy(winlatorState = WINLATOR_REGISTRATION_MISSING),
+                winlatorInstalled = true,
+            ),
+        )
+        assertFalse(
+            managedDeleteNeedsWinlatorRoundTrip(
+                ready.copy(winlatorGameId = null),
+                winlatorInstalled = true,
+            ),
+        )
+        assertFalse(managedDeleteNeedsWinlatorRoundTrip(ready, winlatorInstalled = false))
+    }
+
+    @Test
+    fun onlyGameNotFoundIsAnIdempotentWinlatorDeleteResult() {
+        assertTrue(
+            winlatorDeleteTargetAlreadyAbsent(
+                WinlatorApi.OperationResult.Failure("GAME_NOT_FOUND", "missing"),
+            ),
+        )
+        assertFalse(
+            winlatorDeleteTargetAlreadyAbsent(
+                WinlatorApi.OperationResult.Failure("WINLATOR_BUSY", "busy"),
+            ),
+        )
+        assertFalse(
+            winlatorDeleteTargetAlreadyAbsent(
+                WinlatorApi.OperationResult.Success(
+                    gameId = "game",
+                    containerId = null,
+                    gameJson = null,
+                    createReconciled = false,
+                    launchDeferred = false,
+                    containerDeleted = false,
+                    containerPreserved = true,
+                    containerReferenceCount = 0,
+                ),
+            ),
+        )
     }
 }

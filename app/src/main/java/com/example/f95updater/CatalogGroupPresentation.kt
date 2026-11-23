@@ -20,6 +20,9 @@ data class CatalogGroupDisplay(
     val sources: List<String>,
     val canonicalTags: List<String>,
     val members: List<SourceCatalogEntry>,
+    val sortDateMember: SourceCatalogEntry? = null,
+    val sortDateLabel: String? = null,
+    val sortDateValue: String? = null,
 ) {
     val sourceCount: Int get() = sources.size
 }
@@ -35,9 +38,27 @@ object CatalogGroupPresentation {
                 .thenByDescending { it.title },
         ) ?: members.first()
 
-    fun of(agmGroupId: String, members: List<SourceCatalogEntry>): CatalogGroupDisplay {
+    fun of(
+        agmGroupId: String,
+        members: List<SourceCatalogEntry>,
+        sortKey: CatalogSortKey? = null,
+        sortDateEpochSeconds: Long = 0L,
+    ): CatalogGroupDisplay {
         val rep = representative(members)
         val newest = LatestReleaseSelector.choose(members) ?: rep
+        val sortDateMember = dateSortMember(members, sortKey, sortDateEpochSeconds)
+        val sortDateLabel = when (sortKey) {
+            CatalogSortKey.Updated -> "Updated"
+            CatalogSortKey.Newest -> "Published"
+            else -> null
+        }
+        val sortDateValue = when (sortKey) {
+            CatalogSortKey.Updated ->
+                sortDateMember?.modifiedAt ?: sortDateMember?.publishedAt
+            CatalogSortKey.Newest ->
+                sortDateMember?.publishedAt ?: sortDateMember?.modifiedAt
+            else -> null
+        }
         val sources = members.map { it.source }
             .distinct()
             .sortedWith(
@@ -62,6 +83,28 @@ object CatalogGroupPresentation {
             sources = sources,
             canonicalTags = canonicalTags,
             members = members,
+            sortDateMember = sortDateMember,
+            sortDateLabel = sortDateLabel,
+            sortDateValue = sortDateValue,
+        )
+    }
+
+    internal fun dateSortMember(
+        members: List<SourceCatalogEntry>,
+        sortKey: CatalogSortKey?,
+        sortDateEpochSeconds: Long = 0L,
+    ): SourceCatalogEntry? {
+        val epoch: (SourceCatalogEntry) -> Long = when (sortKey) {
+            CatalogSortKey.Updated -> ::catalogUpdatedEpochSeconds
+            CatalogSortKey.Newest -> ::catalogPublishedEpochSeconds
+            else -> return null
+        }
+        val candidates = sortDateEpochSeconds.takeIf { it > 0L }?.let { target ->
+            members.filter { epoch(it) == target }.takeIf { it.isNotEmpty() }
+        } ?: members
+        return candidates.maxWithOrNull(
+            compareBy<SourceCatalogEntry> { epoch(it) }
+                .thenBy { SourceRegistry.priority(it.source) },
         )
     }
 }
