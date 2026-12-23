@@ -1577,6 +1577,7 @@ private class InstalledScreenState {
     var subViewOpen by mutableStateOf(false)
     var subLogsOpen by mutableStateOf(false)
     var settingsDialogOpen by mutableStateOf(false)
+    var liveDiagnosticsEnabled by mutableStateOf(false)
     var downloadsOpen by mutableStateOf(false)
     var downloadFolderPickerOpen by mutableStateOf(false)
     var catalogRefreshDialogOpen by mutableStateOf(false)
@@ -2314,22 +2315,22 @@ fun InstalledScreen(
                     return@launch
                 }
                 val route = InstallRouting.routeArchive(analysis.entryNames)
-                val decision = if (allowUpgradePrompt) {
-                    ManagedArchiveUpgradeCoordinator.decide(route, analysis, st.apps)
-                } else {
-                    ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew
-                }
+                val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(route, analysis, st.apps)
+                val targets = managedUpgradeTargets(st.apps, matches)
                 AppLog.i(
                     "ManagedUpgrade",
                     "Routing ${file.name}: route=$route upgradeEligible=" +
-                        "${InstallRouting.isManagedUpgradeEligible(route)} decision=$decision " +
+                        "${InstallRouting.isManagedUpgradeEligible(route)} targets=${targets.size} " +
+                        "recommended=${targets.count { it.recommended }} " +
                         "promptAllowed=$allowUpgradePrompt",
                 )
-                when (decision) {
-                    is ManagedArchiveUpgradeCoordinator.Decision.Upgrade -> {
-                        st.upgradePrompt = ManagedUpgradePrompt(file, decision.matches, route)
-                    }
-                    ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew -> dispatchArchiveRoute(file, route)
+                if (allowUpgradePrompt &&
+                    InstallRouting.isManagedUpgradeEligible(route) &&
+                    targets.isNotEmpty()
+                ) {
+                    st.upgradePrompt = ManagedUpgradePrompt(file, targets, route)
+                } else {
+                    dispatchArchiveRoute(file, route)
                 }
             } catch (t: Exception) {
                 if (t is kotlinx.coroutines.CancellationException) throw t
@@ -2437,6 +2438,7 @@ fun InstalledScreen(
     LaunchedEffect(Unit) {
         st.overwriteManualMatches = MatchingPrefs.overwriteManualMatches(context.applicationContext)
         st.resetAcksOnRefresh = MatchingPrefs.resetAcksOnRefresh(context.applicationContext)
+        st.liveDiagnosticsEnabled = AppLog.isLiveMirrorEnabled()
     }
     val expanded = remember { mutableStateListOf<String>() }
     val collapsedTreeFolders = remember { mutableStateListOf<String>() }
@@ -3952,18 +3954,12 @@ fun InstalledScreen(
         if (route is InstallRouting.ArchiveRoute.Unsupported) {
             return base.copy(kind = BatchItemKind.Unsupported, note = route.message, installable = false)
         }
-        val decision = ManagedArchiveUpgradeCoordinator.decide(route, analysis, st.apps)
-        val targets = (decision as? ManagedArchiveUpgradeCoordinator.Decision.Upgrade)?.matches.orEmpty()
-            .mapNotNull { candidate ->
-                candidate.app.managedGameId?.let { id ->
-                    BatchUpgradeTarget(
-                        managedGameId = id,
-                        label = candidate.app.label,
-                        storagePath = candidate.app.storagePath.orEmpty(),
-                        reason = candidate.reason,
-                    )
-                }
-            }
+        val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(route, analysis, st.apps)
+        val targets = if (InstallRouting.isManagedUpgradeEligible(route)) {
+            managedUpgradeTargets(st.apps, matches)
+        } else {
+            emptyList()
+        }
         AppLog.i(
             "ManagedUpgrade",
             "Preflight ${file.name}: route=$route upgradeTargets=${targets.size}",
@@ -4001,7 +3997,7 @@ fun InstalledScreen(
             AppLog.i(
                 "Install",
                 "Bulk preflight scanned ${current.items.size} file(s); " +
-                    "${current.decisionItems.size} need an update decision",
+                    "${current.decisionItems.size} need an install-or-update decision",
             )
         }
     }
@@ -4047,7 +4043,7 @@ fun InstalledScreen(
         rememberPickerDir(file)
         when (val decision = item.decision) {
             is BatchInstallDecision.Upgrade -> {
-                val target = st.apps.firstOrNull { it.managedGameId == decision.managedGameId }
+                val target = resolveManagedUpgradeTarget(st.apps, decision.managedGameId)
                 if (target == null) {
                     val message = "${item.name}: ${decision.targetLabel} is no longer in the library."
                     if (session.isUnattendedActive) pauseRun(message)
@@ -7380,6 +7376,20 @@ fun InstalledScreen(
                 }
             },
             engineDiscoveryRunning = st.managedEngineBulkProgress != null,
+            liveDiagnosticsEnabled = st.liveDiagnosticsEnabled,
+            onToggleLiveDiagnostics = {
+                val enabled = !st.liveDiagnosticsEnabled
+                AppLog.setLiveMirrorEnabled(context.applicationContext, enabled)
+                    .onSuccess {
+                        st.liveDiagnosticsEnabled = enabled
+                        st.snackbarMsg = if (enabled) {
+                            "Live diagnostic access enabled"
+                        } else {
+                            "Live diagnostic access disabled"
+                        }
+                    }
+                    .onFailure { st.snackbarMsg = it.message }
+            },
             onDismiss = { st.settingsDialogOpen = false },
         )
     }
@@ -9054,66 +9064,34 @@ fun InstalledScreen(
         )
     }
     st.upgradePrompt?.let { prompt ->
-        AlertDialog(
-            onDismissRequest = { st.upgradePrompt = null },
-            title = { Text("Update an installed game?") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "AGM matched this archive to an installed managed game. Updating extracts it " +
-                            "into a brand new folder, copies your saves into it, then re-points AGM and " +
-                            "every engine at it. The old folder is kept and renamed so you can delete it " +
-                            "once the update works.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        UpgradeTargetDialog(
+            archiveName = prompt.archive.name,
+            targets = prompt.targets,
+            description = "Choose any installed non-Android game to replace. AGM extracts into a " +
+                "new folder, copies saves, then re-points AGM and its engines. The old folder is " +
+                "kept and renamed until you delete it.",
+            onUpgrade = { selected ->
+                val app = resolveManagedUpgradeTarget(st.apps, selected.managedGameId)
+                if (app == null) {
+                    st.upgradePrompt = null
+                    st.snackbarMsg = "${selected.label} is no longer available as an upgrade target."
+                } else {
+                    AppLog.i(
+                        "ManagedUpgrade",
+                        "User selected upgrade target '${app.label}' for archive " +
+                            "${prompt.archive.name} recommended=${selected.recommended}",
                     )
-                    prompt.matches.forEach { candidate ->
-                        val app = candidate.app
-                        Surface(
-                            tonalElevation = 1.dp,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    AppLog.i(
-                                        "ManagedUpgrade",
-                                        "User selected upgrade target '${app.label}' for archive " +
-                                            "${prompt.archive.name} evidence=${candidate.evidence}"
-                                    )
-                                    st.upgradePrompt = null
-                                    reportInstallRefusal(upgradeFlow.start(prompt.archive, app))
-                                },
-                        ) {
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                Text(app.label, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    app.storagePath ?: app.storageFolderName ?: "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    candidate.reason,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
+                    st.upgradePrompt = null
+                    reportInstallRefusal(upgradeFlow.start(prompt.archive, app))
                 }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val archive = prompt.archive
-                    val route = prompt.installAsNewRoute
-                    st.upgradePrompt = null
-                    dispatchArchiveRoute(archive, route)
-                }) { Text("Install as new") }
+            onInstallAsNew = {
+                val archive = prompt.archive
+                val route = prompt.installAsNewRoute
+                st.upgradePrompt = null
+                dispatchArchiveRoute(archive, route)
             },
-            dismissButton = {
-                TextButton(onClick = { st.upgradePrompt = null }) { Text("Cancel") }
-            },
+            onDismiss = { st.upgradePrompt = null },
         )
     }
     st.apkInstallConfirm?.let { apk ->

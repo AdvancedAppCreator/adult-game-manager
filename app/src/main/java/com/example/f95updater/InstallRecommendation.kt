@@ -47,46 +47,61 @@ object InstallRecommendation {
     private val kirikiroidCapableEngines = setOf(
         GameEngine.KIRIKIRI,
     )
+    private val rgssArchiveExtensions = setOf("rgssad", "rgss2a", "rgss3a")
 
-    fun analyze(relativePaths: List<String>): RunnerAdvice {
-        val paths = relativePaths
-            .asSequence()
-            .map { it.replace('\\', '/').trim().trimStart('/').lowercase() }
-            .filter { it.isNotBlank() }
-            .toList()
-        val names = paths.map { it.substringAfterLast('/') }
-        fun anyName(pred: (String) -> Boolean) = names.any(pred)
-        fun anyPath(pred: (String) -> Boolean) = paths.any(pred)
-        fun ext(n: String) = n.substringAfterLast('.', "")
+    fun analyze(relativePaths: List<String>): RunnerAdvice = analyze(relativePaths.asSequence())
+
+    fun analyze(relativePaths: Sequence<String>): RunnerAdvice {
+        var renpy = false
+        var rpgMakerMvMz = false
+        var rpgMakerRgss = false
+        var wolfData = false
+        var wolfConfig = false
+        var wolfGame = false
+        var kirikiri = false
+        var unity = false
+        var unreal = false
+        var html = false
+        var executable = false
+        relativePaths.forEach { raw ->
+            val path = raw.replace('\\', '/').trim().trimStart('/').lowercase()
+            if (path.isBlank()) return@forEach
+            val name = path.substringAfterLast('/')
+            val extension = name.substringAfterLast('.', "")
+            renpy = renpy ||
+                path.contains("renpy/") ||
+                extension == "rpa" ||
+                extension == "rpyc" ||
+                extension == "rpy"
+            rpgMakerMvMz = rpgMakerMvMz ||
+                path.contains("www/") ||
+                name == "package.json" ||
+                name == "nw.dll"
+            rpgMakerRgss = rpgMakerRgss ||
+                extension in rgssArchiveExtensions ||
+                (name.startsWith("rgss") && extension == "dll")
+            wolfData = wolfData || name == "data.wolf" || name == "guruguru.dll"
+            wolfConfig = wolfConfig || name == "config.exe"
+            wolfGame = wolfGame || name == "game.exe"
+            kirikiri = kirikiri || extension == "xp3"
+            unity = unity || name == "unityplayer.dll" || path.contains("_data/")
+            unreal = unreal ||
+                path.contains("engine/binaries") ||
+                name.endsWith("-win64-shipping.exe") ||
+                extension == "pak"
+            html = html || extension == "html" || extension == "htm"
+            executable = executable || extension == "exe"
+        }
 
         val engine = when {
-            // Ren'Py: renpy/ runtime dir, *.rpa/*.rpyc archives, game/ + lib/.
-            anyPath { it.contains("renpy/") } ||
-                anyName { ext(it) == "rpa" || ext(it) == "rpyc" || ext(it) == "rpy" } ->
-                GameEngine.RENPY
-            // RPG Maker MV/MZ: NW.js layout (www/, package.json, nw.dll).
-            anyPath { it.contains("www/") } || anyName { it == "package.json" || it == "nw.dll" } ->
-                GameEngine.RPGM_MV_MZ
-            // RPG Maker XP/VX/VXAce: RGSS packed archives or the RGSS runtime DLL.
-            anyName { ext(it) in setOf("rgssad", "rgss2a", "rgss3a") } ||
-                anyName { it.startsWith("rgss") && ext(it) == "dll" } ->
-                GameEngine.RPGM_RGSS
-            // Wolf RPG Editor.
-            anyName { it == "data.wolf" || it == "guruguru.dll" } ||
-                anyName { it == "config.exe" } && anyName { it == "game.exe" } ->
-                GameEngine.WOLF_RPG
-            // KiriKiri / KAG.
-            anyName { ext(it) == "xp3" } -> GameEngine.KIRIKIRI
-            // Unity.
-            anyName { it == "unityplayer.dll" } || anyPath { it.contains("_data/") } ->
-                GameEngine.UNITY
-            // Unreal Engine.
-            anyPath { it.contains("engine/binaries") } ||
-                anyName { it.endsWith("-win64-shipping.exe") || ext(it) == "pak" } ->
-                GameEngine.UNREAL
-            // Bare HTML game.
-            anyName { ext(it) in setOf("html", "htm") } && anyName { ext(it) == "exe" }.not() ->
-                GameEngine.HTML
+            renpy -> GameEngine.RENPY
+            rpgMakerMvMz -> GameEngine.RPGM_MV_MZ
+            rpgMakerRgss -> GameEngine.RPGM_RGSS
+            wolfData || wolfConfig && wolfGame -> GameEngine.WOLF_RPG
+            kirikiri -> GameEngine.KIRIKIRI
+            unity -> GameEngine.UNITY
+            unreal -> GameEngine.UNREAL
+            html && !executable -> GameEngine.HTML
             else -> GameEngine.NATIVE_OR_UNKNOWN
         }
 

@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -28,9 +30,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -210,8 +217,8 @@ fun BatchPreflightDialog(
                     )
                     if (decisions > 0) {
                         Text(
-                            "$decisions file(s) match an installed game. AGM asks about each one before " +
-                                "the queue starts.",
+                            "$decisions non-Android archive(s) can update an installed game. AGM asks " +
+                                "about each one before the queue starts.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -270,7 +277,9 @@ private fun BatchPreflightRow(item: BatchPreflightItem) {
             )
             val detail = when {
                 item.note != null -> item.note
-                item.needsDecision -> "Matches ${item.targets.first().label}"
+                item.needsDecision -> item.targets.firstOrNull { it.recommended }?.let {
+                    "Detected match: ${it.label}"
+                } ?: "Choose an installed game to update or install as new"
                 else -> null
             }
             if (detail != null) {
@@ -292,8 +301,8 @@ private fun BatchPreflightRow(item: BatchPreflightItem) {
 }
 
 /**
- * One up-front decision for an archive that proved it updates an installed game. Every exit path
- * settles the item, so the preflight can never stall waiting for an answer that never comes.
+ * One up-front decision for an eligible non-Android archive. Every exit path settles the item, so
+ * the preflight can never stall waiting for an answer that never comes.
  */
 @Composable
 fun BatchUpgradeDecisionDialog(
@@ -305,38 +314,152 @@ fun BatchUpgradeDecisionDialog(
     onSkip: () -> Unit,
     onSkipAll: () -> Unit,
 ) {
+    UpgradeTargetDialog(
+        archiveName = item.name,
+        targets = item.targets,
+        title = "Update an installed game? ($position of $total)",
+        description = "Choose the installed game this archive replaces, install it as a new game, " +
+            "or skip it. Nothing is installed until every file has an answer.",
+        onUpgrade = onUpgrade,
+        onInstallAsNew = onInstallAsNew,
+        onDismiss = onSkip,
+        dismissLabel = "Skip",
+        extraDismissAction = if (total > 1) {
+            { TextButton(onClick = onSkipAll) { Text("Skip all") } }
+        } else {
+            null
+        },
+    )
+}
+
+@Composable
+fun UpgradeTargetDialog(
+    archiveName: String,
+    targets: List<BatchUpgradeTarget>,
+    title: String = "Update an installed game?",
+    description: String,
+    onUpgrade: (BatchUpgradeTarget) -> Unit,
+    onInstallAsNew: () -> Unit,
+    onDismiss: () -> Unit,
+    dismissLabel: String = "Cancel",
+    extraDismissAction: (@Composable () -> Unit)? = null,
+) {
+    var query by remember(archiveName, targets) { mutableStateOf("") }
+    var selectedTarget by remember(archiveName, targets) { mutableStateOf<BatchUpgradeTarget?>(null) }
+    val filteredTargets = remember(query, targets) {
+        val normalized = query.trim()
+        if (normalized.isEmpty()) {
+            targets
+        } else {
+            targets.filter {
+                it.label.contains(normalized, ignoreCase = true) ||
+                    it.storagePath.contains(normalized, ignoreCase = true)
+            }
+        }
+    }
+    selectedTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { selectedTarget = null },
+            title = { Text("Confirm game update") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Archive", style = MaterialTheme.typography.labelLarge)
+                    Text(archiveName, style = MaterialTheme.typography.bodyMedium)
+                    Text("Installed game to replace", style = MaterialTheme.typography.labelLarge)
+                    Text(target.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        target.storagePath,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (target.recommended) {
+                        Text(
+                            "AGM detected this as the likely match.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(
+                        "AGM will install the archive into a new folder, copy supported saves, " +
+                            "re-point AGM and its engines to the new folder, and keep the old folder " +
+                            "renamed for manual deletion.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Confirm that this is the game you intend to replace.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { onUpgrade(target) }) { Text("Update game") }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedTarget = null }) { Text("Back") }
+            },
+        )
+        return
+    }
     AlertDialog(
-        onDismissRequest = onSkip,
-        title = { Text("Update an installed game? ($position of $total)") },
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
         text = {
             Column(
-                modifier = Modifier.heightIn(max = 320.dp).dialogVerticalScroll(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(item.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(archiveName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Choose the installed game this archive replaces, install it as a new game, or " +
-                        "skip it. Nothing is installed until every file has an answer.",
+                    description,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                item.targets.forEach { target ->
-                    ElevatedCard(
-                        onClick = { onUpgrade(target) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                            Text("Update ${target.label}", fontWeight = FontWeight.SemiBold)
-                            if (target.storagePath.isNotBlank()) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search installed games") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(filteredTargets, key = { it.managedGameId }) { target ->
+                        ElevatedCard(
+                            onClick = { selectedTarget = target },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                                 Text(
-                                    target.storagePath,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    if (target.recommended) "Update ${target.label} (detected match)"
+                                    else "Update ${target.label}",
+                                    fontWeight = FontWeight.SemiBold,
                                 )
+                                if (target.storagePath.isNotBlank()) {
+                                    Text(
+                                        target.storagePath,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                target.reason?.let {
+                                    Text(
+                                        it,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
+                        }
+                    }
+                    if (filteredTargets.isEmpty()) {
+                        item {
                             Text(
-                                target.reason,
+                                "No installed games match this search.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -348,8 +471,8 @@ fun BatchUpgradeDecisionDialog(
         confirmButton = { TextButton(onClick = onInstallAsNew) { Text("Install as new") } },
         dismissButton = {
             Row {
-                if (total > 1) TextButton(onClick = onSkipAll) { Text("Skip all") }
-                TextButton(onClick = onSkip) { Text("Skip") }
+                extraDismissAction?.invoke()
+                TextButton(onClick = onDismiss) { Text(dismissLabel) }
             }
         },
     )

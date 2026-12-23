@@ -72,27 +72,23 @@ class ManagedArchiveUpgradeRoutingTest {
     }
 
     @Test
-    fun matchingManagedGameOffersAnUpgrade() {
-        val decision = ManagedArchiveUpgradeCoordinator.decide(
+    fun matchingManagedGameIsRecommended() {
+        val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(
             route = InstallRouting.ArchiveRoute.ChooseRunner,
             analysis = analysis("Midnight Paradise"),
             apps = listOf(managedApp("Midnight Paradise")),
         )
 
-        assertTrue(decision is ManagedArchiveUpgradeCoordinator.Decision.Upgrade)
-        assertEquals(
-            listOf("Midnight Paradise"),
-            (decision as ManagedArchiveUpgradeCoordinator.Decision.Upgrade).matches.map { it.app.label },
-        )
+        assertEquals(listOf("Midnight Paradise"), matches.map { it.app.label })
     }
 
     @Test
-    fun aSharedGenericWordNeverOffersAnUpgrade() {
+    fun aSharedGenericWordIsNeverRecommended() {
         listOf("Public Release", "Game Patch", "Paradise", "Compressed Build").forEach { name ->
             assertEquals(
                 name,
-                ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew,
-                ManagedArchiveUpgradeCoordinator.decide(
+                emptyList<ManagedUpgradeCandidate>(),
+                ManagedArchiveInspector.findEligibleUpgradeMatches(
                     route = InstallRouting.ArchiveRoute.ChooseRunner,
                     analysis = analysis(name),
                     apps = listOf(managedApp("Midnight Paradise")),
@@ -102,22 +98,21 @@ class ManagedArchiveUpgradeRoutingTest {
     }
 
     @Test
-    fun aVersionedArchiveOfTheSameGameStillRoutesToAnUpgrade() {
-        val decision = ManagedArchiveUpgradeCoordinator.decide(
+    fun aVersionedArchiveOfTheSameGameIsStillRecommended() {
+        val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(
             route = InstallRouting.ArchiveRoute.ChooseRunner,
             analysis = analysis("Midnight Paradise 0 20 pc"),
             apps = listOf(managedApp("Midnight Paradise"), managedApp("Grandma's House")),
         )
-        val matches = (decision as ManagedArchiveUpgradeCoordinator.Decision.Upgrade).matches
         assertEquals(listOf("Midnight Paradise"), matches.map { it.app.label })
         assertTrue(matches.single().reason.isNotBlank())
     }
 
     @Test
-    fun noMatchFallsBackToInstallingAsNew() {
+    fun noMatchProducesNoRecommendation() {
         assertEquals(
-            ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew,
-            ManagedArchiveUpgradeCoordinator.decide(
+            emptyList<ManagedUpgradeCandidate>(),
+            ManagedArchiveInspector.findEligibleUpgradeMatches(
                 route = InstallRouting.ArchiveRoute.ChooseRunner,
                 analysis = analysis("Something Entirely Different"),
                 apps = listOf(managedApp("Midnight Paradise")),
@@ -126,7 +121,7 @@ class ManagedArchiveUpgradeRoutingTest {
     }
 
     @Test
-    fun androidAndBucketArchivesNeverOfferAnUpgrade() {
+    fun androidAndBucketArchivesNeverProduceARecommendation() {
         val apps = listOf(managedApp("Midnight Paradise"))
         listOf(
             InstallRouting.ArchiveRoute.Extract(InstallRouting.Target.Android),
@@ -137,8 +132,8 @@ class ManagedArchiveUpgradeRoutingTest {
         ).forEach { route ->
             assertEquals(
                 route.toString(),
-                ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew,
-                ManagedArchiveUpgradeCoordinator.decide(route, analysis("Midnight Paradise"), apps),
+                emptyList<ManagedUpgradeCandidate>(),
+                ManagedArchiveInspector.findEligibleUpgradeMatches(route, analysis("Midnight Paradise"), apps),
             )
         }
     }
@@ -164,8 +159,8 @@ class ManagedArchiveUpgradeRoutingTest {
         val managedWithoutPath = managedApp("Midnight Paradise", path = null)
 
         assertEquals(
-            ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew,
-            ManagedArchiveUpgradeCoordinator.decide(
+            emptyList<ManagedUpgradeCandidate>(),
+            ManagedArchiveInspector.findEligibleUpgradeMatches(
                 InstallRouting.ArchiveRoute.ChooseRunner,
                 analysis("Midnight Paradise"),
                 listOf(legacy, android, managedWithoutId, managedWithoutPath),

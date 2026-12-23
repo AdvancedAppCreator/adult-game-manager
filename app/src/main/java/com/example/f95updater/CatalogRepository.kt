@@ -14,7 +14,10 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +49,51 @@ private val LABELS_LASTMOD_KEY = stringPreferencesKey("labels_lastmod")
 private val LASTSYNC_KEY = longPreferencesKey("catalog_last_sync_ms")
 private val SIZE_KEY     = longPreferencesKey("catalog_size_bytes")
 private val COUNT_KEY    = longPreferencesKey("catalog_count")
+
+internal class CatalogBuildTrace(
+    private val databaseFile: File,
+    private val timeoutMs: Long,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+    private val startedAt = clock()
+    @Volatile private var phase = "starting"
+    @Volatile private var phaseStartedAt = startedAt
+    @Volatile private var processed = 0
+    @Volatile private var total = 0
+
+    fun phase(name: String, detail: String = "") {
+        val now = clock()
+        val previous = phase
+        val previousElapsed = now - phaseStartedAt
+        phase = name
+        phaseStartedAt = now
+        AppLog.i(
+            "CatalogBuild",
+            "phase=$name previous=$previous previousMs=$previousElapsed " +
+                "elapsedMs=${now - startedAt} progress=$processed/$total " +
+                "tmpBytes=${temporaryBytes()}" +
+                detail.takeIf(String::isNotBlank)?.let { " $it" }.orEmpty(),
+        )
+    }
+
+    fun progress(completed: Int, expected: Int) {
+        processed = completed
+        total = expected
+    }
+
+    fun heartbeat() {
+        val now = clock()
+        AppLog.i(
+            "CatalogBuild",
+            "heartbeat phase=$phase phaseMs=${now - phaseStartedAt} elapsedMs=${now - startedAt} " +
+                "progress=$processed/$total tmpBytes=${temporaryBytes()} " +
+                "timeoutExceeded=${now - startedAt >= timeoutMs}",
+        )
+    }
+
+    private fun temporaryBytes(): Long =
+        File(databaseFile.parentFile, "${databaseFile.name}.tmp").length()
+}
 
 @Serializable
 private data class CatalogEnvelope(
@@ -788,9 +836,18 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
 
     private suspend fun prepareCatalogDatabaseNow(): CatalogDatabaseInfo =
         catalogDatabasePreparationMutex.withLock {
+            val trace = CatalogBuildTrace(catalogRowsDatabaseFile, catalogPrepareTimeoutMs)
+            val heartbeatScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val heartbeat = heartbeatScope.launch {
+                while (isActive) {
+                    delay(15_000L)
+                    trace.heartbeat()
+                }
+            }
+            try {
             try {
                 withTimeout(catalogPrepareTimeoutMs) {
-                    prepareCatalogDatabaseSerially()
+                    prepareCatalogDatabaseSerially(trace)
                 }.also { catalogBuildFailureReported = false }
             } catch (timeout: TimeoutCancellationException) {
                 // Should not happen now that a full rebuild completes in seconds, but if a
@@ -818,9 +875,14 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                 }
                 throw error
             }
+            } finally {
+                heartbeat.cancel()
+                heartbeatScope.cancel()
+            }
         }
 
-    private suspend fun prepareCatalogDatabaseSerially(): CatalogDatabaseInfo {
+    private suspend fun prepareCatalogDatabaseSerially(trace: CatalogBuildTrace): CatalogDatabaseInfo {
+        trace.phase("signature")
         AppLog.i("Catalog", "prepareSerially: enter; computing signature")
         val signature = catalogRowsSignature()
         val databaseFile = catalogRowsDatabaseFile
@@ -837,6 +899,7 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
             CatalogRowsDatabaseStore.isValid(databaseFile, signature) &&
             (targetRevision == null || CatalogRowsDatabaseStore.revision(databaseFile) == targetRevision)
         ) {
+            trace.phase("reuse_existing")
             AppLog.i("Catalog", "prepareSerially: existing DB is valid; reusing")
             _catalogBuildProgress.value = 1f
             deleteLegacyCatalogIndexes()
@@ -844,6 +907,7 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
         }
 
         AppLog.i("Catalog", "prepareSerially: DB invalid/missing; loading source index")
+        trace.phase("load_sources")
         _catalogBuildProgress.value = 0f
         try {
         val totalEstimate = registry?.catalogs?.sumOf { it.count ?: 0 } ?: 0
@@ -855,6 +919,7 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
             ?.sortedBy { it.name }
             .orEmpty()
         AppLog.i("Catalog", "prepareSerially: rebuilding from ${sourceFiles.size} source file(s)")
+        trace.phase("database_start", "sources=${sourceFiles.size} totalEstimate=$totalEstimate")
         val buildContext = currentCoroutineContext()
         if (sourceFiles.isNotEmpty()) {
             CatalogRowsDatabaseStore.synchronizeStreamingFromSourceEntries(
@@ -866,6 +931,10 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                     sourceFiles.forEachIndexed { index, sourceFile ->
                         buildContext.ensureActive()
                         val fileStartedAt = System.currentTimeMillis()
+                        trace.phase(
+                            "source_${index + 1}_${sourceFiles.size}",
+                            "file=${sourceFile.name}",
+                        )
                         val result = SourceCatalogEnvelopeStreamReader.read(
                             file = sourceFile,
                             onEntry = { entry ->
@@ -889,6 +958,7 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                                 )
                                 processed++
                                 if (totalEstimate > 0 && processed % 1000 == 0) {
+                                    trace.progress(processed, totalEstimate)
                                     _catalogBuildProgress.value =
                                         (processed.toFloat() / totalEstimate).coerceIn(0f, 0.99f)
                                 }
@@ -904,6 +974,8 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
                         )
                     }
                 },
+                onProgress = trace::progress,
+                onPhase = { trace.phase(it) },
                 checkCancelled = buildContext::ensureActive,
             )
         } else {
@@ -922,8 +994,10 @@ class CatalogRepository(private val context: Context) : AutoCloseable {
         check(CatalogRowsDatabaseStore.isValid(databaseFile, signature)) {
             "Catalog database validation failed after synchronization"
         }
+        trace.phase("validation_complete")
 
         deleteLegacyCatalogIndexes()
+        trace.phase("database_info")
         return catalogDatabaseInfo(databaseFile, signature)
         } finally {
             _catalogBuildProgress.value = 1f

@@ -101,6 +101,7 @@ private enum class AppSettingsTab(val label: String) {
     Permissions("Access"),
     Browsing("Browser"),
     Games("Games"),
+    Diagnostics("Logs"),
 }
 
 private data class CardColorOption(val name: String, val hex: String)
@@ -145,6 +146,8 @@ internal fun AppSettingsDialog(
     onOpenNonAndroidSettings: () -> Unit,
     onFindAllEngines: () -> Unit,
     engineDiscoveryRunning: Boolean,
+    liveDiagnosticsEnabled: Boolean,
+    onToggleLiveDiagnostics: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var selectedTab by remember { mutableStateOf(AppSettingsTab.Appearance) }
@@ -312,7 +315,40 @@ internal fun AppSettingsDialog(
                                 onClick = onFindAllEngines,
                             )
                         }
-
+                        AppSettingsTab.Diagnostics -> {
+                            SettingsSectionHeader("Local diagnostic access")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = hasAllFiles) { onToggleLiveDiagnostics() }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Allow live log access")
+                                    Text(
+                                        if (hasAllFiles) {
+                                            AppLog.LIVE_MIRROR_PATH
+                                        } else {
+                                            "Grant All Files access first."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = liveDiagnosticsEnabled,
+                                    enabled = hasAllFiles,
+                                    onCheckedChange = { onToggleLiveDiagnostics() },
+                                )
+                            }
+                            Text(
+                                "Keeps a bounded, credential-redacted copy of the current session log " +
+                                    "in shared Documents. Disable it to remove the shared copy.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }

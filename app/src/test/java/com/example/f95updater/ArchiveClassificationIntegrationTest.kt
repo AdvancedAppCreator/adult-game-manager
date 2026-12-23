@@ -113,12 +113,11 @@ class ArchiveClassificationIntegrationTest {
         val analysis = ManagedArchiveInspector.analyze(archive)
         assertTrue(analysis.nameHints.any { it.evidence == ManagedNameEvidence.Metadata })
 
-        val decision = ManagedArchiveUpgradeCoordinator.decide(
+        val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(
             route = InstallRouting.routeArchive(analysis.entryNames),
             analysis = analysis,
             apps = listOf(managedApp("Grandma's House", "id-gh"), managedApp("Midnight Paradise", "id-mp")),
         )
-        val matches = (decision as ManagedArchiveUpgradeCoordinator.Decision.Upgrade).matches
         assertEquals(listOf("Grandma's House"), matches.map { it.app.label })
         assertEquals(ManagedNameEvidence.Metadata, matches.single().evidence)
     }
@@ -143,15 +142,12 @@ class ArchiveClassificationIntegrationTest {
         val metadata = analysis.nameHints.filter { it.evidence == ManagedNameEvidence.Metadata }
         assertTrue(metadata.any { it.value == "Midnight Paradise" })
 
-        val decision = ManagedArchiveUpgradeCoordinator.decide(
+        val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(
             route = InstallRouting.routeArchive(analysis.entryNames),
             analysis = analysis,
             apps = listOf(managedApp("Midnight Paradise", "id-mp")),
         )
-        assertEquals(
-            listOf("Midnight Paradise"),
-            (decision as ManagedArchiveUpgradeCoordinator.Decision.Upgrade).matches.map { it.app.label },
-        )
+        assertEquals(listOf("Midnight Paradise"), matches.map { it.app.label })
     }
 
     @Test
@@ -164,13 +160,12 @@ class ArchiveClassificationIntegrationTest {
         }
 
         val analysis = ManagedArchiveInspector.analyze(archive)
-        assertEquals(
-            ManagedArchiveUpgradeCoordinator.Decision.InstallAsNew,
-            ManagedArchiveUpgradeCoordinator.decide(
+        assertTrue(
+            ManagedArchiveInspector.findEligibleUpgradeMatches(
                 route = InstallRouting.routeArchive(analysis.entryNames),
                 analysis = analysis,
                 apps = listOf(managedApp("Grandma's House", "id-gh"), managedApp("Midnight Paradise", "id-mp")),
-            ),
+            ).isEmpty(),
         )
     }
 }

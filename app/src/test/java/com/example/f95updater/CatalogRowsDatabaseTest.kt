@@ -848,6 +848,7 @@ class CatalogRowsDatabaseTest {
     fun streamingSynchronizationBuildsSourceEntriesAndReportsExpectedProgress() {
         val database = File(temporaryFolder.root, "streaming-build.db")
         val progress = mutableListOf<Pair<Int, Int>>()
+        val phases = mutableListOf<String>()
 
         CatalogRowsDatabaseStore.synchronizeStreamingFromSourceEntries(
             file = database,
@@ -863,12 +864,17 @@ class CatalogRowsDatabaseTest {
                 emit(CatalogRowsStreamEntry(sourceEntry("2", "Second")))
             },
             onProgress = { completed, total -> progress += completed to total },
+            onPhase = phases::add,
         )
 
         assertTrue(CatalogRowsDatabaseStore.isValid(database, "stream-first"))
         assertEquals(2, CatalogRowsDatabaseStore.totalCount(database))
         assertEquals(listOf("Completed"), CatalogRowsDatabaseStore.tagLabels(database))
         assertEquals(listOf(2 to 2), progress)
+        assertTrue(phases.contains("rows_stream"))
+        assertTrue(phases.contains("rows_commit"))
+        assertTrue(phases.contains("indexes_complete"))
+        assertEquals("database_complete", phases.last())
     }
 
     @Test

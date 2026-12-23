@@ -74,11 +74,6 @@ object InstallRouting {
         data class Unsupported(val message: String) : ArchiveRoute
     }
 
-    enum class UpgradeInspectionRoute {
-        ShowUpgradePrompt,
-        ExtractAsNewInstall,
-    }
-
     fun routePick(fileNameOrExtension: String): PickRoute {
         val ext = normalizedExtension(fileNameOrExtension)
         return when {
@@ -150,9 +145,6 @@ object InstallRouting {
         if (fileNames.isNotEmpty()) return ArchiveRoute.Other
         return ArchiveRoute.Unsupported("This archive appears to be empty.")
     }
-
-    fun routeUpgradeInspection(matches: List<Any>): UpgradeInspectionRoute =
-        if (matches.isNotEmpty()) UpgradeInspectionRoute.ShowUpgradePrompt else UpgradeInspectionRoute.ExtractAsNewInstall
 
     /**
      * Whether a classified archive may replace an installed managed game. Android packages, video

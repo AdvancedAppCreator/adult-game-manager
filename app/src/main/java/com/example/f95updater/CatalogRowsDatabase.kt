@@ -177,6 +177,7 @@ internal object CatalogRowsDatabaseStore {
             }
         },
         onProgress = onProgress,
+        onPhase = {},
         checkCancelled = checkCancelled,
         tempStore = tempStore,
     )
@@ -194,6 +195,7 @@ internal object CatalogRowsDatabaseStore {
         revision: CatalogRowsRevision? = null,
         producer: ((CatalogRowsStreamEntry) -> Unit) -> Unit,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
+        onPhase: (String) -> Unit = {},
         checkCancelled: () -> Unit = {},
         tempStore: CatalogRowsTempStoreMode = CatalogRowsTempStoreMode.FILE,
     ) = synchronizeGenerated(
@@ -210,6 +212,7 @@ internal object CatalogRowsDatabaseStore {
             }
         },
         onProgress = onProgress,
+        onPhase = onPhase,
         checkCancelled = checkCancelled,
         tempStore = tempStore,
     )
@@ -221,13 +224,14 @@ internal object CatalogRowsDatabaseStore {
         revision: CatalogRowsRevision? = null,
         producer: ((CatalogSearchEntry, List<String>) -> Unit) -> Unit,
         onProgress: (completed: Int, total: Int) -> Unit,
+        onPhase: (String) -> Unit,
         checkCancelled: () -> Unit,
         tempStore: CatalogRowsTempStoreMode,
     ) {
         try {
             synchronizeGeneratedOnce(
                 file, signature, expectedCount, producer, onProgress, checkCancelled, tempStore,
-                revision,
+                revision, onPhase,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -248,7 +252,7 @@ internal object CatalogRowsDatabaseStore {
             try {
                 synchronizeGeneratedOnce(
                     file, signature, expectedCount, producer, onProgress, checkCancelled, tempStore,
-                    revision,
+                    revision, onPhase,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -294,6 +298,7 @@ internal object CatalogRowsDatabaseStore {
         checkCancelled: () -> Unit,
         tempStore: CatalogRowsTempStoreMode,
         revision: CatalogRowsRevision?,
+        onPhase: (String) -> Unit,
     ) {
         require(expectedCount == null || expectedCount > 0) {
             "Expected catalog row count must be positive when provided"
@@ -313,11 +318,14 @@ internal object CatalogRowsDatabaseStore {
         val temporary = File(file.parentFile, "${file.name}.tmp")
         deleteDatabaseFiles(temporary)
         try {
+            onPhase("sqlite_open")
             BundledSQLiteDriver().open(
                 temporary.absolutePath,
                 SQLITE_OPEN_READWRITE or SQLITE_OPEN_CREATE or SQLITE_OPEN_FULLMUTEX,
             ).use { connection ->
+                onPhase("sqlite_configure")
                 configureForBuild(connection)
+                onPhase("schema_create")
                 createSchema(connection)
                 updateDatabase(
                     connection,
@@ -329,11 +337,14 @@ internal object CatalogRowsDatabaseStore {
                     checkCancelled,
                     freshBuild = true,
                     revision = revision,
+                    onPhase = onPhase,
                 )
-                createIndexes(connection)
+                createIndexes(connection, onPhase)
             }
+            onPhase("database_replace")
             checkCancelled()
             replaceDatabase(temporary, file)
+            onPhase("database_complete")
         } catch (error: Throwable) {
             deleteDatabaseFiles(temporary)
             throw error
@@ -364,6 +375,7 @@ internal object CatalogRowsDatabaseStore {
             }
         },
         onProgress = onProgress,
+        onPhase = {},
         checkCancelled = checkCancelled,
         tempStore = tempStore,
     )
@@ -693,29 +705,31 @@ internal object CatalogRowsDatabaseStore {
         writeMeta(connection, META_SCHEMA, SCHEMA_VERSION)
     }
 
-    private fun createIndexes(connection: SQLiteConnection) {
-        connection.execSQL("CREATE INDEX idx_catalog_rows_source ON catalog_rows(source)")
-        connection.execSQL("CREATE INDEX idx_catalog_rows_source_id ON catalog_rows(source, source_id)")
-        connection.execSQL(
-            "CREATE INDEX idx_catalog_rows_f95_thread ON catalog_rows(f95_thread_id) " +
+    private fun createIndexes(connection: SQLiteConnection, onPhase: (String) -> Unit) {
+        val indexes = listOf(
+            "source" to "CREATE INDEX idx_catalog_rows_source ON catalog_rows(source)",
+            "source_id" to "CREATE INDEX idx_catalog_rows_source_id ON catalog_rows(source, source_id)",
+            "f95_thread" to
+                "CREATE INDEX idx_catalog_rows_f95_thread ON catalog_rows(f95_thread_id) " +
                 "WHERE f95_thread_id IS NOT NULL",
-        )
-        connection.execSQL("CREATE INDEX idx_catalog_rows_url ON catalog_rows(canonical_url)")
-        connection.execSQL("CREATE INDEX idx_catalog_rows_group ON catalog_rows(agm_group_id)")
-        connection.execSQL("CREATE INDEX idx_catalog_rows_title ON catalog_rows(title_lower, row_id)")
-        connection.execSQL(
-            "CREATE INDEX idx_catalog_rows_rating " +
+            "url" to "CREATE INDEX idx_catalog_rows_url ON catalog_rows(canonical_url)",
+            "group" to "CREATE INDEX idx_catalog_rows_group ON catalog_rows(agm_group_id)",
+            "title" to "CREATE INDEX idx_catalog_rows_title ON catalog_rows(title_lower, row_id)",
+            "rating" to
+                "CREATE INDEX idx_catalog_rows_rating " +
                 "ON catalog_rows(sort_rating, sort_popularity, row_id)",
+            "updated" to
+                "CREATE INDEX idx_catalog_rows_updated ON catalog_rows(sort_updated, row_id)",
+            "newest" to
+                "CREATE INDEX idx_catalog_rows_newest ON catalog_rows(sort_newest, row_id)",
+            "popularity" to
+                "CREATE INDEX idx_catalog_rows_popularity ON catalog_rows(sort_popularity, row_id)",
         )
-        connection.execSQL(
-            "CREATE INDEX idx_catalog_rows_updated ON catalog_rows(sort_updated, row_id)",
-        )
-        connection.execSQL(
-            "CREATE INDEX idx_catalog_rows_newest ON catalog_rows(sort_newest, row_id)",
-        )
-        connection.execSQL(
-            "CREATE INDEX idx_catalog_rows_popularity ON catalog_rows(sort_popularity, row_id)",
-        )
+        indexes.forEachIndexed { index, (name, sql) ->
+            onPhase("index_${index + 1}_${indexes.size}_$name")
+            connection.execSQL(sql)
+        }
+        onPhase("indexes_complete")
     }
 
     private fun updateDatabase(
@@ -728,6 +742,7 @@ internal object CatalogRowsDatabaseStore {
         checkCancelled: () -> Unit,
         freshBuild: Boolean,
         revision: CatalogRowsRevision?,
+        onPhase: (String) -> Unit,
     ) {
         val startedAt = System.currentTimeMillis()
         var inserted = 0
@@ -737,6 +752,7 @@ internal object CatalogRowsDatabaseStore {
         val labelsByToken = LinkedHashMap<String, String>()
         connection.execSQL("BEGIN IMMEDIATE")
         try {
+            onPhase("rows_stream")
             connection.execSQL(
                 "CREATE TEMP TABLE IF NOT EXISTS catalog_rows_seen_keys(" +
                     "entry_key TEXT PRIMARY KEY) WITHOUT ROWID",
@@ -786,12 +802,15 @@ internal object CatalogRowsDatabaseStore {
                     if (expectedCount == null && processed % PROGRESS_INTERVAL != 0) {
                         onProgress(processed, processed)
                     }
+                    onPhase("rows_finalize")
                     val removed = if (freshBuild) 0 else rowsWriter.deleteUnseen()
                     if (!freshBuild) searchWriter.deleteUnseen()
                     replaceTagLabels(connection, labelsByToken)
                     writeMeta(connection, META_SIGNATURE, signature)
                     revision?.let { writeRevision(connection, it) }
+                    onPhase("rows_commit")
                     connection.execSQL("COMMIT")
+                    onPhase("rows_committed")
                     AppLog.i(
                         "CatalogRows",
                         "$operation rows=$processed inserted=$inserted updated=$updated " +

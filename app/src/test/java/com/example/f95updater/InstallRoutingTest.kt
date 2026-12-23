@@ -169,28 +169,6 @@ class InstallRoutingTest {
     }
 
     @Test
-    fun upgradeInspectionOnlyFallsThroughWhenNoMatchesExist() {
-        val match = InstalledApp(
-            packageName = "joiplay.test",
-            label = "Test JoiPlay Game",
-            versionName = "",
-            versionCode = 0,
-            source = AppSource.JoiPlay,
-            storagePath = "C:\\Games\\Test",
-            joiPlayExecFile = "Game.exe",
-        )
-
-        assertEquals(
-            InstallRouting.UpgradeInspectionRoute.ShowUpgradePrompt,
-            InstallRouting.routeUpgradeInspection(listOf(match)),
-        )
-        assertEquals(
-            InstallRouting.UpgradeInspectionRoute.ExtractAsNewInstall,
-            InstallRouting.routeUpgradeInspection(emptyList()),
-        )
-    }
-
-    @Test
     fun pickerExtensionsCoverEverySupportedInput() {
         assertTrue(
             InstallRouting.pickerExtensions.containsAll(

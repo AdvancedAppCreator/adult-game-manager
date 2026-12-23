@@ -42,6 +42,7 @@ private const val CATALOG_PAGE_PREFETCH_DISTANCE = 20
 
 internal class CatalogScreenRetainedState {
     var databaseSignature: String? = null
+    var databaseGeneration by mutableIntStateOf(0)
     var totalCatalogCount: Int = 0
     var availableTagLabels: List<String> = emptyList()
     var filteredGroups: List<CatalogRowsGroup> = emptyList()
@@ -60,6 +61,7 @@ internal class CatalogScreenRetainedState {
         filteredGroups = emptyList()
         filteredCount = 0
         filterKey = null
+        databaseGeneration++
     }
 
     fun clearPrepared() {
@@ -481,7 +483,7 @@ internal fun CatalogScreen(
         }
     }
 
-    LaunchedEffect(databaseReady, currentFilterKey) {
+    LaunchedEffect(databaseReady, retainedState.databaseGeneration, currentFilterKey) {
         if (!databaseReady) {
             val previousQuery = rowsQuery
             rowsQuery = null

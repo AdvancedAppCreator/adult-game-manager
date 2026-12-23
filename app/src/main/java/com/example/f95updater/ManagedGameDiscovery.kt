@@ -39,7 +39,7 @@ data class ManagedEngineDiscoverySummary(
 )
 
 object ManagedGameDiscovery {
-    private const val MAX_FILES = 20_000
+    private val joiPlayLaunchExtensions = setOf("exe", "html", "htm", "py", "sh")
 
     fun inspect(
         root: File,
@@ -57,16 +57,15 @@ object ManagedGameDiscovery {
             require(isInside(root, it)) { "Selected launch file must be inside the managed game folder." }
         }
 
-        val files = listFiles(root)
-        require(files.isNotEmpty()) { "Managed game folder contains no files." }
-        val relativePaths = files.map { it.relativeTo(root).invariantSeparatorsPath }
-        val advice = InstallRecommendation.analyze(relativePaths)
+        val scan = DiscoveryScan(root)
+        val advice = InstallRecommendation.analyze(relativeFilePaths(root, scan::consider))
+        require(scan.fileCount > 0) { "Managed game folder contains no files." }
         val executable = selectedLaunchFile?.takeIf { it.extension.equals("exe", true) }
-            ?: chooseWindowsExecutable(root, files)
+            ?: scan.windowsExecutable
         val joiPlayLaunch = selectedLaunchFile?.takeIf { InstallRouting.isJoiPlayLaunchCandidate(it.name) }
-            ?: chooseJoiPlayLaunch(root, files, advice.engine)
-        val kirikiroidStartup = chooseKirikiroidStartup(root, files)
-        val joiPlayType = joiPlayType(advice.engine, files)
+            ?: scan.chooseJoiPlayLaunch(advice.engine)
+        val kirikiroidStartup = scan.kirikiroidStartup
+        val joiPlayType = scan.joiPlayType(advice.engine)
 
         val joiBinding = if (advice.joiPlayCapable && joiPlayLaunch != null && joiPlayType != null) {
             ManagedRunnerBinding.JoiPlay(
@@ -244,8 +243,10 @@ object ManagedGameDiscovery {
         )
     }
 
-    private fun listFiles(root: File): List<File> {
-        val result = ArrayList<File>()
+    private fun relativeFilePaths(
+        root: File,
+        onFile: (File) -> Unit,
+    ): Sequence<String> = sequence {
         val pending = ArrayDeque<File>()
         pending.add(root)
         while (pending.isNotEmpty()) {
@@ -256,59 +257,93 @@ object ManagedGameDiscovery {
                 if (child.isDirectory) {
                     pending.addLast(child)
                 } else if (child.isFile) {
-                    result += child
-                    require(result.size <= MAX_FILES) {
-                        "Game contains more than $MAX_FILES files; choose its actual game folder."
-                    }
+                    onFile(child)
+                    yield(child.relativeTo(root).invariantSeparatorsPath)
                 }
             }
         }
-        return result
     }
 
-    private fun chooseWindowsExecutable(root: File, files: List<File>): File? =
-        files.asSequence()
-            .filter { it.extension.equals("exe", true) }
-            .filterNot { it.name.equals("unins000.exe", true) || it.name.contains("config", true) }
-            .minWithOrNull(compareBy<File>({ executableRank(it.name) }, { depth(root, it) }, { it.name.lowercase() }))
+    private class DiscoveryScan(private val root: File) {
+        var fileCount = 0
+            private set
+        var windowsExecutable: File? = null
+            private set
+        var kirikiroidStartup: File? = null
+            private set
+        private val joiPlayLaunches = mutableMapOf<String, File>()
+        private var hasRgss3a = false
+        private var hasRgss2a = false
+        private var hasRmmzCore = false
+        private var startupTjs: File? = null
+        private var dataXp3: File? = null
+        private var otherXp3: File? = null
 
-    private fun chooseJoiPlayLaunch(
-        root: File,
-        files: List<File>,
-        engine: InstallRecommendation.GameEngine,
-    ): File? {
-        val preferred = when (engine) {
-            InstallRecommendation.GameEngine.HTML -> setOf("html", "htm")
-            InstallRecommendation.GameEngine.RENPY,
-            InstallRecommendation.GameEngine.RPGM_RGSS,
-            InstallRecommendation.GameEngine.RPGM_MV_MZ -> setOf("exe", "html", "htm", "py", "sh")
-            else -> emptySet()
-        }
-        return files.asSequence()
-            .filter { it.extension.lowercase() in preferred }
-            .minWithOrNull(compareBy<File>({ joiPlayRank(it.name) }, { depth(root, it) }, { it.name.lowercase() }))
-    }
-
-    private fun chooseKirikiroidStartup(root: File, files: List<File>): File? =
-        files.firstOrNull { it.name.equals("startup.tjs", true) }
-            ?: files.firstOrNull { it.name.equals("data.xp3", true) }
-            ?: files.asSequence()
-                .filter { it.extension.equals("xp3", true) }
-                .minWithOrNull(compareBy<File>({ depth(root, it) }, { it.name.lowercase() }))
-
-    private fun joiPlayType(engine: InstallRecommendation.GameEngine, files: List<File>): String? =
-        when (engine) {
-            InstallRecommendation.GameEngine.RENPY -> "renpy"
-            InstallRecommendation.GameEngine.RPGM_RGSS -> when {
-                files.any { it.extension.equals("rgss3a", true) } -> "rpgmvxa"
-                files.any { it.extension.equals("rgss2a", true) } -> "rpgmvx"
-                else -> "rpgmxp"
+        fun consider(file: File) {
+            fileCount++
+            val extension = file.extension.lowercase()
+            if (extension == "exe" &&
+                !file.name.equals("unins000.exe", true) &&
+                !file.name.contains("config", true)
+            ) {
+                windowsExecutable = better(
+                    windowsExecutable,
+                    file,
+                    compareBy({ executableRank(it.name) }, { depth(root, it) }, { it.name.lowercase() }),
+                )
             }
-            InstallRecommendation.GameEngine.RPGM_MV_MZ ->
-                if (files.any { it.name.equals("rmmz_core.js", true) }) "rpgmmz" else "rpgmmv"
-            InstallRecommendation.GameEngine.HTML -> "html"
-            else -> null
+            if (extension in joiPlayLaunchExtensions) {
+                joiPlayLaunches[extension] = better(
+                    joiPlayLaunches[extension],
+                    file,
+                    compareBy({ joiPlayRank(it.name) }, { depth(root, it) }, { it.name.lowercase() }),
+                )
+            }
+            hasRgss3a = hasRgss3a || extension == "rgss3a"
+            hasRgss2a = hasRgss2a || extension == "rgss2a"
+            hasRmmzCore = hasRmmzCore || file.name.equals("rmmz_core.js", true)
+            when {
+                file.name.equals("startup.tjs", true) -> startupTjs = startupTjs ?: file
+                file.name.equals("data.xp3", true) -> dataXp3 = dataXp3 ?: file
+                extension == "xp3" -> {
+                    otherXp3 = better(
+                        otherXp3,
+                        file,
+                        compareBy({ depth(root, it) }, { it.name.lowercase() }),
+                    )
+                }
+            }
+            kirikiroidStartup = startupTjs ?: dataXp3 ?: otherXp3
         }
+
+        fun chooseJoiPlayLaunch(engine: InstallRecommendation.GameEngine): File? {
+            val preferred = when (engine) {
+                InstallRecommendation.GameEngine.HTML -> setOf("html", "htm")
+                InstallRecommendation.GameEngine.RENPY,
+                InstallRecommendation.GameEngine.RPGM_RGSS,
+                InstallRecommendation.GameEngine.RPGM_MV_MZ -> setOf("exe", "html", "htm", "py", "sh")
+                else -> emptySet()
+            }
+            return preferred.mapNotNull(joiPlayLaunches::get)
+                .minWithOrNull(compareBy({ joiPlayRank(it.name) }, { depth(root, it) }, { it.name.lowercase() }))
+        }
+
+        fun joiPlayType(engine: InstallRecommendation.GameEngine): String? =
+            when (engine) {
+                InstallRecommendation.GameEngine.RENPY -> "renpy"
+                InstallRecommendation.GameEngine.RPGM_RGSS -> when {
+                    hasRgss3a -> "rpgmvxa"
+                    hasRgss2a -> "rpgmvx"
+                    else -> "rpgmxp"
+                }
+                InstallRecommendation.GameEngine.RPGM_MV_MZ -> if (hasRmmzCore) "rpgmmz" else "rpgmmv"
+                InstallRecommendation.GameEngine.HTML -> "html"
+                else -> null
+            }
+    }
+
+    private fun better(current: File?, candidate: File, comparator: Comparator<File>): File =
+        if (current == null || comparator.compare(candidate, current) < 0) candidate else current
 
     private fun executableRank(name: String): Int = when {
         name.equals("game.exe", true) -> 0

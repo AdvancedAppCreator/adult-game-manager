@@ -86,6 +86,8 @@ Adult Game Manager is designed to work locally on the device.
 - No analytics are included.
 - No site login is required.
 - Log upload is optional and user-initiated.
+- Optional live diagnostic access writes a bounded, credential-redacted current-session log to
+  `Documents/AdultGameManager/logs/current.txt`; disabling it removes the shared copy.
 - Storage-related permissions are used only for user-selected local file, folder, install, backup, and save-tool flows.
 - Broad package visibility is used to inventory installed games and discover compatible launcher/runtime apps.
 - Usage access and all-files access are Android special accesses requested through system settings for optional library metadata and direct local-file workflows.

@@ -17,6 +17,7 @@ class BatchInstallPreflightTest {
         label = label,
         storagePath = "/storage/emulated/0/Games/$label",
         reason = "The archive file name reads \u201C$label\u201D.",
+        recommended = true,
     )
 
     private fun archive(name: String, targets: List<BatchUpgradeTarget> = emptyList()) =
@@ -69,7 +70,7 @@ class BatchInstallPreflightTest {
     }
 
     @Test
-    fun onlyArchivesWithProvenTargetsNeedADecision() {
+    fun everyEligibleArchiveWithAvailableTargetsNeedsADecision() {
         val preflight = scanned(
             archive("a.zip", listOf(target("id-a", "Alpha"))),
             archive("b.zip"),
@@ -80,6 +81,65 @@ class BatchInstallPreflightTest {
         assertEquals(listOf("a.zip"), preflight.decisionItems.map { it.name })
         assertEquals(4, preflight.total)
         assertEquals(3, preflight.installableCount)
+    }
+
+    @Test
+    fun targetListIncludesEveryManagedGameAndRanksDetectedMatchFirst() {
+        val alpha = InstalledApp(
+            packageName = "managed:alpha",
+            label = "Alpha",
+            versionName = "",
+            versionCode = 0,
+            source = AppSource.Managed,
+            managedGameId = "alpha",
+            storagePath = "/games/Alpha",
+        )
+        val beta = alpha.copy(
+            packageName = "managed:beta",
+            label = "Beta",
+            managedGameId = "beta",
+            storagePath = "/games/Beta",
+        )
+        val android = alpha.copy(
+            packageName = "android.game",
+            label = "Android Game",
+            source = AppSource.Android,
+            managedGameId = null,
+        )
+        val match = ManagedUpgradeCandidate(
+            app = beta,
+            evidence = ManagedNameEvidence.ArchiveName,
+            archiveTitle = "Beta",
+            installedTitle = "Beta",
+            source = "Beta.zip",
+            exact = true,
+        )
+
+        val targets = managedUpgradeTargets(listOf(alpha, android, beta), listOf(match))
+
+        assertEquals(listOf("beta", "alpha"), targets.map { it.managedGameId })
+        assertTrue(targets.first().recommended)
+        assertFalse(targets.last().recommended)
+        assertTrue(targets.first().reason!!.contains("Beta"))
+    }
+
+    @Test
+    fun resolvingAChoiceRejectsAndroidAndIncompleteManagedRecords() {
+        val valid = InstalledApp(
+            packageName = "managed:valid",
+            label = "Valid",
+            versionName = "",
+            versionCode = 0,
+            source = AppSource.Managed,
+            managedGameId = "valid",
+            storagePath = "/games/Valid",
+        )
+        val android = valid.copy(source = AppSource.Android, managedGameId = "android")
+        val missingPath = valid.copy(managedGameId = "missing", storagePath = null)
+
+        assertEquals(valid, resolveManagedUpgradeTarget(listOf(android, missingPath, valid), "valid"))
+        assertNull(resolveManagedUpgradeTarget(listOf(android, missingPath, valid), "android"))
+        assertNull(resolveManagedUpgradeTarget(listOf(android, missingPath, valid), "missing"))
     }
 
     @Test

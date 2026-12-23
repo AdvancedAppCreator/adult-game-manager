@@ -19,8 +19,8 @@ import java.util.zip.ZipOutputStream
 
 /**
  * On-device coverage of the bulk-install preflight: every picked file is inspected with the real
- * archive readers before the queue starts, upgrade candidates come from proven identity evidence,
- * and the queue then executes exactly the decisions the user made — never a second guess.
+ * archive readers before the queue starts, every eligible archive offers the full managed library,
+ * detected identity evidence marks a recommendation, and the queue executes the user's decision.
  */
 @RunWith(AndroidJUnit4::class)
 class BulkInstallPreflightAndroidTest {
@@ -75,13 +75,12 @@ class BulkInstallPreflightAndroidTest {
         if (route is InstallRouting.ArchiveRoute.Unsupported) {
             return base.copy(kind = BatchItemKind.Unsupported, note = route.message, installable = false)
         }
-        val decision = ManagedArchiveUpgradeCoordinator.decide(route, analysis, apps)
-        val targets = (decision as? ManagedArchiveUpgradeCoordinator.Decision.Upgrade)?.matches.orEmpty()
-            .mapNotNull { candidate ->
-                candidate.app.managedGameId?.let { id ->
-                    BatchUpgradeTarget(id, candidate.app.label, candidate.app.storagePath.orEmpty(), candidate.reason)
-                }
-            }
+        val matches = ManagedArchiveInspector.findEligibleUpgradeMatches(route, analysis, apps)
+        val targets = if (InstallRouting.isManagedUpgradeEligible(route)) {
+            managedUpgradeTargets(apps, matches)
+        } else {
+            emptyList()
+        }
         return base.copy(targets = targets)
     }
 
@@ -92,7 +91,7 @@ class BulkInstallPreflightAndroidTest {
     }
 
     @Test
-    fun everyFileIsClassifiedAndOnlyProvenUpdatesAskAQuestion() = runBlocking {
+    fun everyEligibleArchiveOffersAllManagedGamesAndRanksTheDetectedMatch() = runBlocking {
         val apps = listOf(managedApp("Grandma's House", "id-gh"), managedApp("Midnight Paradise", "id-mp"))
         val update = zip(
             "GrandmasHouse-0.111-pc.zip",
@@ -115,13 +114,17 @@ class BulkInstallPreflightAndroidTest {
         val state = preflight(listOf(update, unrelated, splitBundle, missing), apps)
 
         assertEquals(4, state.scanned)
-        assertEquals(listOf(update.name), state.decisionItems.map { it.name })
-        assertEquals("Grandma's House", state.decisionItems.single().targets.single().label)
+        assertEquals(listOf(update.name, unrelated.name), state.decisionItems.map { it.name })
+        assertEquals(
+            listOf("Grandma's House", "Midnight Paradise"),
+            state.decisionItems.first().targets.map { it.label },
+        )
+        assertTrue(state.decisionItems.first().targets.first().recommended)
+        assertTrue(state.decisionItems[1].targets.none { it.recommended })
         assertFalse(state.items[2].installable)
         assertTrue(state.items[2].note!!.contains("Split APK"))
         assertFalse(state.items[3].installable)
         assertEquals("File no longer exists", state.items[3].note)
-        assertTrue("an unrelated archive asks nothing", state.items[1].targets.isEmpty())
     }
 
     @Test
@@ -146,11 +149,14 @@ class BulkInstallPreflightAndroidTest {
         val first = state.currentDecision!!
         state = state.decide(
             first.path,
-            BatchInstallDecision.Upgrade(first.targets.single().managedGameId, first.targets.single().label),
+            BatchInstallDecision.Upgrade(first.targets.first().managedGameId, first.targets.first().label),
         )
         val second = state.currentDecision!!
         assertEquals(skipped.name, second.name)
         state = state.decide(second.path, BatchInstallDecision.Skip)
+        val third = state.currentDecision!!
+        assertEquals(plain.name, third.name)
+        state = state.decide(third.path, BatchInstallDecision.InstallAsNew)
         assertTrue(state.isResolved)
 
         var session = state.toSession().startNext()
@@ -162,7 +168,7 @@ class BulkInstallPreflightAndroidTest {
 
         session = session.settleActive(BatchItemStatus.Done).startNext()
         assertEquals("the skipped item never becomes active", plain.name, session.current?.name)
-        assertNull("a file with no candidate carries no decision", session.current?.decision)
+        assertEquals(BatchInstallDecision.InstallAsNew, session.current?.decision)
 
         session = session.settleActive(BatchItemStatus.Done).startNext()
         assertTrue(session.isComplete)
@@ -175,7 +181,11 @@ class BulkInstallPreflightAndroidTest {
         val apps = listOf(managedApp("Grandma's House", "id-gh"))
         val files = (1..3).map { zip("Brand New Game $it.zip", mapOf("Brand New Game $it/Game.exe" to "exe")) }
 
-        val session = preflight(files, apps).chooseMode(automatic = true).toSession().startNext()
+        var state = preflight(files, apps).chooseMode(automatic = true)
+        state.pendingDecisions.forEach {
+            state = state.decide(it.path, BatchInstallDecision.InstallAsNew)
+        }
+        val session = state.toSession().startNext()
         assertEquals(files.first().name, session.current?.name)
 
         val cancelled = session.cancelRemaining()
@@ -195,7 +205,11 @@ class BulkInstallPreflightAndroidTest {
 
         var firstRun = BatchInstallPreflight(runId = 1L, total = files.size)
         for (file in files) firstRun = firstRun.withItem(classify(file, apps))
-        val first = firstRun.finishScan().chooseMode(automatic = true).toSession().startNext()
+        var firstState = firstRun.finishScan().chooseMode(automatic = true)
+        firstState.pendingDecisions.forEach {
+            firstState = firstState.decide(it.path, BatchInstallDecision.InstallAsNew)
+        }
+        val first = firstState.toSession().startNext()
 
         // A new run is refused while the first one is live...
         assertNotNull(BulkRunGuard.refuse(null, first))
@@ -206,7 +220,11 @@ class BulkInstallPreflightAndroidTest {
 
         var secondRun = BatchInstallPreflight(runId = 2L, total = files.size)
         for (file in files) secondRun = secondRun.withItem(classify(file, apps))
-        val second = secondRun.finishScan().chooseMode(automatic = true).toSession().startNext()
+        var secondState = secondRun.finishScan().chooseMode(automatic = true)
+        secondState.pendingDecisions.forEach {
+            secondState = secondState.decide(it.path, BatchInstallDecision.InstallAsNew)
+        }
+        val second = secondState.toSession().startNext()
 
         val activePath = second.current!!.path
         assertEquals(files.first().absolutePath, activePath)

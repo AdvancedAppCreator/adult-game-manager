@@ -29,7 +29,7 @@ data class ManagedArchiveAnalysis(
 
 data class ManagedUpgradePrompt(
     val archive: File,
-    val matches: List<ManagedUpgradeCandidate>,
+    val targets: List<BatchUpgradeTarget>,
     val installAsNewRoute: InstallRouting.ArchiveRoute,
 )
 
@@ -101,6 +101,13 @@ object ManagedArchiveInspector {
         analysis: ManagedArchiveAnalysis,
         apps: List<InstalledApp>,
     ): List<ManagedUpgradeCandidate> = ManagedUpgradeIdentity.candidates(analysis.nameHints, apps)
+
+    fun findEligibleUpgradeMatches(
+        route: InstallRouting.ArchiveRoute,
+        analysis: ManagedArchiveAnalysis,
+        apps: List<InstalledApp>,
+    ): List<ManagedUpgradeCandidate> =
+        if (InstallRouting.isManagedUpgradeEligible(route)) findUpgradeMatches(analysis, apps) else emptyList()
 
     private fun zipEntries(archive: File): List<String> =
         ZipFile(archive).fileHeaders.map { it.fileName }
@@ -273,27 +280,6 @@ object ManagedArchiveInspector {
             .replace(Regex("""[_\-.]+"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
-}
-
-/** Decides whether a classified archive should offer an upgrade of an installed managed game. */
-object ManagedArchiveUpgradeCoordinator {
-    sealed interface Decision {
-        data class Upgrade(val matches: List<ManagedUpgradeCandidate>) : Decision
-        data object InstallAsNew : Decision
-    }
-
-    fun decide(
-        route: InstallRouting.ArchiveRoute,
-        analysis: ManagedArchiveAnalysis,
-        apps: List<InstalledApp>,
-    ): Decision {
-        if (!InstallRouting.isManagedUpgradeEligible(route)) return Decision.InstallAsNew
-        val matches = ManagedArchiveInspector.findUpgradeMatches(analysis, apps)
-        return when (InstallRouting.routeUpgradeInspection(matches)) {
-            InstallRouting.UpgradeInspectionRoute.ShowUpgradePrompt -> Decision.Upgrade(matches)
-            InstallRouting.UpgradeInspectionRoute.ExtractAsNewInstall -> Decision.InstallAsNew
-        }
-    }
 }
 
 /**

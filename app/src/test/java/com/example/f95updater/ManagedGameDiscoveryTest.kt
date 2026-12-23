@@ -137,6 +137,32 @@ class ManagedGameDiscoveryTest {
         }
     }
 
+    @Test
+    fun largeGameFoldersAreInspectedWithoutAFileCountLimit() {
+        val root = Files.createTempDirectory("managed-large").toFile()
+        try {
+            root.resolve("Game.exe").writeText("exe")
+            val assets = root.resolve("assets").apply { mkdir() }
+            repeat(20_001) { index ->
+                assets.resolve("asset-$index.bin").createNewFile()
+            }
+
+            val inspection = ManagedGameDiscovery.inspect(
+                root = root,
+                joiPlayAvailable = true,
+                winlatorAvailable = true,
+                kirikiroidAvailable = true,
+            )
+
+            assertTrue(inspection.candidate(ManagedRunnerKind.Winlator).compatible)
+            val binding = inspection.candidate(ManagedRunnerKind.Winlator).binding
+                as ManagedRunnerBinding.Winlator
+            assertEquals(root.resolve("Game.exe").absolutePath, binding.executablePath)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun ManagedGameInspection.candidate(kind: ManagedRunnerKind): ManagedRunnerCandidate =
         candidates.single { it.kind == kind }
 }

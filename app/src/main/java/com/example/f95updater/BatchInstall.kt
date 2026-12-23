@@ -26,7 +26,7 @@ enum class BatchItemStatus {
         get() = this == Done || this == Failed || this == Skipped
 }
 
-/** What the user decided to do with an archive that matched an installed managed game. */
+/** What the user decided to do with an installable non-Android archive. */
 sealed interface BatchInstallDecision {
     /** Replace the named installed managed game. */
     data class Upgrade(val managedGameId: String, val targetLabel: String) : BatchInstallDecision
@@ -38,13 +38,55 @@ sealed interface BatchInstallDecision {
     data object Skip : BatchInstallDecision
 }
 
-/** An installed managed game an archive proved it updates, flattened for the pure model. */
+/** An installed managed game that can be selected as an archive's upgrade target. */
 data class BatchUpgradeTarget(
     val managedGameId: String,
     val label: String,
     val storagePath: String,
-    val reason: String,
+    val reason: String? = null,
+    val recommended: Boolean = false,
 )
+
+fun managedUpgradeTargets(
+    apps: List<InstalledApp>,
+    matches: List<ManagedUpgradeCandidate>,
+): List<BatchUpgradeTarget> {
+    val matchesById = matches.mapNotNull { candidate ->
+        candidate.app.managedGameId?.let { it to candidate }
+    }.toMap()
+    return apps.asSequence()
+        .filter {
+            it.source == AppSource.Managed &&
+                !it.managedGameId.isNullOrBlank() &&
+                !it.storagePath.isNullOrBlank()
+        }
+        .distinctBy { it.managedGameId }
+        .map { app ->
+            val id = requireNotNull(app.managedGameId)
+            val match = matchesById[id]
+            BatchUpgradeTarget(
+                managedGameId = id,
+                label = app.label,
+                storagePath = requireNotNull(app.storagePath),
+                reason = match?.reason,
+                recommended = match != null,
+            )
+        }
+        .sortedWith(
+            compareByDescending<BatchUpgradeTarget> { it.recommended }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label },
+        )
+        .toList()
+}
+
+fun resolveManagedUpgradeTarget(
+    apps: List<InstalledApp>,
+    managedGameId: String,
+): InstalledApp? = apps.firstOrNull {
+    it.source == AppSource.Managed &&
+        it.managedGameId == managedGameId &&
+        !it.storagePath.isNullOrBlank()
+}
 
 data class BatchItem(
     val path: String,
@@ -167,14 +209,14 @@ data class BatchPreflightItem(
     val note: String? = null,
     val installable: Boolean = true,
 ) {
-    /** Only an installable file with a proven upgrade target needs the user to decide anything. */
+    /** Every installable non-Android archive with available managed games gets an explicit choice. */
     val needsDecision: Boolean get() = installable && targets.isNotEmpty()
 }
 
 /**
- * The scan phase of a bulk run: every file is classified, then every archive that proved it updates
- * an installed game is decided by the user. Installation starts only once [isResolved] is true, so
- * no destructive choice is ever made mid-queue.
+ * The scan phase of a bulk run: every file is classified, then every eligible non-Android archive
+ * can be installed as new or pointed at any existing managed game. Installation starts only once
+ * [isResolved] is true, so no destructive choice is ever made mid-queue.
  */
 data class BatchInstallPreflight(
     val runId: Long = 0L,
